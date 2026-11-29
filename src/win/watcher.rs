@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_OPERATION_ABORTED, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NOTIFY_ENUM_DIR, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE,
     FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
@@ -18,14 +18,12 @@ use windows::Win32::System::IO::{CancelIoEx, OVERLAPPED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Event {
+    pub id: WatchId,
     pub token: u64,
-    /// Buffer overflowed — caller should rescan.
-    pub overflow: bool,
     /// The watch died (directory removed / unreachable).
     pub gone: bool,
-    pub changes: Vec<(u32, String)>,
 }
 
 struct Watch {
@@ -33,15 +31,14 @@ struct Watch {
     handle: HANDLE,
     buf: Vec<u32>,
     token: u64,
-    subtree: bool,
-    filter: FILE_NOTIFY_CHANGE,
+    file: Option<Box<[u8]>>,
     closing: bool,
 }
 
 thread_local! {
     static WATCHES: RefCell<HashMap<usize, Box<Watch>>> = RefCell::new(HashMap::new());
     static NEXT_ID: Cell<usize> = const { Cell::new(1) };
-    static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    static EVENTS: RefCell<HashMap<WatchId, Event>> = RefCell::new(HashMap::new());
     static NOTIFY: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
 }
 
@@ -50,14 +47,19 @@ pub fn set_notify(hwnd: HWND, msg: u32) {
     NOTIFY.with(|n| n.set((hwnd.0 as isize, msg)));
 }
 
-pub fn take_events() -> Vec<Event> {
-    EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()))
+pub fn take_events() -> impl Iterator<Item = Event> {
+    EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()).into_values())
 }
 
 fn push(ev: Event) {
-    EVENTS.with(|e| e.borrow_mut().push(ev));
+    let first = EVENTS.with(|e| {
+        let mut pending = e.borrow_mut();
+        let first = pending.is_empty();
+        pending.entry(ev.id).and_modify(|old| old.gone |= ev.gone).or_insert(ev);
+        first
+    });
     let (hwnd, msg) = NOTIFY.with(Cell::get);
-    if hwnd != 0 {
+    if first && hwnd != 0 {
         unsafe {
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0));
         }
@@ -68,7 +70,9 @@ fn push(ev: Event) {
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub struct WatchId(usize);
 
-pub fn watch(path: &str, token: u64, subtree: bool) -> Option<WatchId> {
+/// `file` filters the directory signal to an ASCII filename (config reload).
+/// Folder consumers only need an invalidation, so they skip the records entirely.
+pub fn watch(path: &str, token: u64, file: Option<&str>) -> Option<WatchId> {
     let handle = unsafe {
         CreateFileW(
             &HSTRING::from(path),
@@ -91,12 +95,7 @@ pub fn watch(path: &str, token: u64, subtree: bool) -> Option<WatchId> {
         handle,
         buf: vec![0u32; 8192],
         token,
-        subtree,
-        filter: FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES
-            | FILE_NOTIFY_CHANGE_SIZE
-            | FILE_NOTIFY_CHANGE_LAST_WRITE,
+        file: file.map(|name| name.as_bytes().into()),
         closing: false,
     });
     w.ov.hEvent = HANDLE(id as *mut _);
@@ -113,24 +112,35 @@ pub fn watch(path: &str, token: u64, subtree: bool) -> Option<WatchId> {
 /// Cancels the watch; resources are released in the completion routine.
 pub fn unwatch(id: WatchId) {
     WATCHES.with(|m| {
-        if let Some(w) = m.borrow_mut().get_mut(&id.0) {
+        if let Some(w) = m.borrow_mut().get_mut(&id.0)
+            && !w.closing
+        {
             w.closing = true;
             unsafe {
                 let _ = CancelIoEx(w.handle, Some(&w.ov));
+                let _ = CloseHandle(w.handle);
             }
         }
     });
 }
 
 fn issue(w: &mut Watch) -> bool {
+    const FILTER: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE(
+        FILE_NOTIFY_CHANGE_FILE_NAME.0
+            | FILE_NOTIFY_CHANGE_DIR_NAME.0
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES.0
+            | FILE_NOTIFY_CHANGE_SIZE.0
+            | FILE_NOTIFY_CHANGE_LAST_WRITE.0,
+    );
     let bytes = (w.buf.len() * 4) as u32;
+    w.ov = OVERLAPPED { hEvent: w.ov.hEvent, ..Default::default() };
     unsafe {
         ReadDirectoryChangesW(
             w.handle,
             w.buf.as_mut_ptr() as *mut _,
             bytes,
-            w.subtree,
-            w.filter,
+            false,
+            FILTER,
             None,
             Some(&mut w.ov),
             Some(completion),
@@ -140,67 +150,51 @@ fn issue(w: &mut Watch) -> bool {
 }
 
 unsafe extern "system" fn completion(err: u32, bytes: u32, ov: *mut OVERLAPPED) {
-    let id = unsafe { (*ov).hEvent.0 as usize };
-    let mut finished: Option<(u64, bool)> = None;
-    let mut event: Option<Event> = None;
-    WATCHES.with(|m| {
+    let id = WatchId(unsafe { (*ov).hEvent.0 as usize });
+    let event = WATCHES.with(|m| {
         let mut map = m.borrow_mut();
-        let Some(w) = map.get_mut(&id) else { return };
-        if w.closing || err == ERROR_OPERATION_ABORTED.0 {
-            finished = Some((w.token, false));
-        } else if err != 0 {
-            finished = Some((w.token, true));
-        } else {
-            let ev = if bytes == 0 {
-                Event { token: w.token, overflow: true, gone: false, changes: Vec::new() }
-            } else {
-                Event { token: w.token, overflow: false, gone: false, changes: parse(&w.buf, bytes as usize) }
-            };
-            event = Some(ev);
-            if !issue(w) {
-                finished = Some((w.token, true));
-            }
+        let w = map.get_mut(&id.0)?;
+        if w.closing {
+            map.remove(&id.0);
+            return None;
         }
-        if finished.is_some()
-            && let Some(w) = map.remove(&id)
-        {
+        let overflow = err == ERROR_NOTIFY_ENUM_DIR.0 || bytes == 0;
+        let hit = overflow || w.file.as_ref().is_none_or(|name| contains_name(&w.buf, bytes as usize, name));
+        let gone = (err != 0 && err != ERROR_NOTIFY_ENUM_DIR.0) || !issue(w);
+        let token = w.token;
+        if gone && let Some(w) = map.remove(&id.0) {
             unsafe {
                 let _ = CloseHandle(w.handle);
             }
         }
+        (hit || gone).then_some(Event { id, token, gone })
     });
     if let Some(ev) = event {
         push(ev);
     }
-    if let Some((token, true)) = finished {
-        push(Event { token, overflow: false, gone: true, changes: Vec::new() });
-    }
 }
 
-fn parse(buf: &[u32], len: usize) -> Vec<(u32, String)> {
+fn contains_name(buf: &[u32], len: usize, name: &[u8]) -> bool {
     let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len.min(buf.len() * 4)) };
-    let mut out = Vec::new();
     let mut off = 0usize;
     while off + 12 <= bytes.len() {
         let rd = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         let next = rd(off) as usize;
-        let action = rd(off + 4);
         let name_len = rd(off + 8) as usize;
         let start = off + 12;
-        if start + name_len > bytes.len() {
-            break;
+        let Some(utf16) = bytes.get(start..start + name_len) else { return true };
+        if name.len() * 2 == utf16.len()
+            && utf16.as_chunks::<2>().0.iter().zip(name).all(|(&[lo, hi], c)| hi == 0 && lo.eq_ignore_ascii_case(c))
+        {
+            return true;
         }
-        let name: Vec<u16> = bytes[start..start + name_len]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        out.push((action, String::from_utf16_lossy(&name)));
         if next == 0 {
-            break;
+            return false;
+        }
+        if next < 12 || next > bytes.len() - off {
+            return true;
         }
         off += next;
     }
-    out
+    true
 }

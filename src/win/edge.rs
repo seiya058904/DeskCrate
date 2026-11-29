@@ -85,14 +85,14 @@ pub fn set_visible(hwnd: HWND, visible: bool) {
 
 /// Registers `host` for AppBar notifications (full-screen apps) without
 /// reserving any screen space.
-pub fn appbar_register(host: HWND, msg: u32) {
+pub fn appbar_register(host: HWND, msg: u32) -> bool {
     let mut abd = APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
         hWnd: host,
         uCallbackMessage: msg,
         ..Default::default()
     };
-    unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
+    unsafe { SHAppBarMessage(ABM_NEW, &mut abd) != 0 }
 }
 
 pub fn appbar_unregister(host: HWND) {

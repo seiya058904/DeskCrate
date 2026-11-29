@@ -5,10 +5,10 @@
 //! undo and the right-drag menu behave exactly like Explorer. We only do
 //! hit-testing (folder vs. sub-folder tile) and highlight feedback.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Weak;
 
-use windows::Win32::Foundation::{HWND, POINT, POINTL};
+use windows::Win32::Foundation::{E_POINTER, HWND, POINT, POINTL};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
 use windows::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropSource, IDropTarget,
@@ -50,17 +50,34 @@ pub struct GridDropTarget {
     hwnd: isize,
     host: Weak<dyn DropHost>,
     st: RefCell<State>,
+    dispatching: Cell<bool>,
+}
+
+struct Dispatch<'a>(&'a Cell<bool>);
+
+impl Drop for Dispatch<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 impl GridDropTarget {
     pub fn create(hwnd: HWND, host: Weak<dyn DropHost>) -> IDropTarget {
-        let helper = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
         GridDropTarget {
             hwnd: hwnd.0 as isize,
             host,
-            st: RefCell::new(State { data: None, path: None, target: None, helper }),
+            st: RefCell::new(State { data: None, path: None, target: None, helper: None }),
+            dispatching: Cell::new(false),
         }
         .into()
+    }
+
+    fn begin_dispatch(&self) -> Option<Dispatch<'_>> {
+        if self.dispatching.get() {
+            return None;
+        }
+        self.dispatching.set(true);
+        Some(Dispatch(&self.dispatching))
     }
 
     fn hwnd(&self) -> HWND {
@@ -73,16 +90,16 @@ impl GridDropTarget {
         let host = self.host.upgrade();
         let resolved = host.as_ref().and_then(|h| h.drop_target_at(screen));
         let mut st = self.st.borrow_mut();
-        let new_path = resolved.as_ref().map(|(p, _)| p.clone());
+        let new_path = resolved.as_ref().map(|(p, _)| p.as_str());
         let allowed = unsafe { *effect };
-        if new_path != st.path || entering {
+        if new_path != st.path.as_deref() || entering {
             if let Some(t) = st.target.take() {
                 unsafe {
                     let _ = t.DragLeave();
                 }
             }
-            st.path = new_path.clone();
-            st.target = new_path.as_deref().and_then(|p| shell_drop_target(self.hwnd(), p));
+            st.path = new_path.map(str::to_owned);
+            st.target = new_path.and_then(|p| shell_drop_target(self.hwnd(), p));
             if let (Some(t), Some(data)) = (&st.target, &st.data) {
                 unsafe {
                     *effect = allowed;
@@ -118,21 +135,37 @@ impl IDropTarget_Impl for GridDropTarget_Impl {
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        let data = data.cloned();
+        if effect.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let Some(_dispatch) = self.begin_dispatch() else {
+            unsafe { *effect = DROPEFFECT_NONE };
+            return Ok(());
+        };
         {
             let mut st = self.st.borrow_mut();
-            st.data = data.clone();
-            if let (Some(h), Some(d)) = (&st.helper, &data) {
-                unsafe {
-                    let _ = h.DragEnter(self.hwnd(), d, &POINT { x: pt.x, y: pt.y }, *effect);
-                }
+            st.data = data.cloned();
+            if st.helper.is_none() {
+                st.helper = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
             }
         }
         self.retarget(keys, pt, effect, true);
+        if let (Some(h), Some(d)) = (&self.st.borrow().helper, data.as_ref()) {
+            unsafe {
+                let _ = h.DragEnter(self.hwnd(), d, &POINT { x: pt.x, y: pt.y }, *effect);
+            }
+        }
         Ok(())
     }
 
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        if effect.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let Some(_dispatch) = self.begin_dispatch() else {
+            unsafe { *effect = DROPEFFECT_NONE };
+            return Ok(());
+        };
         self.retarget(keys, pt, effect, false);
         let st = self.st.borrow();
         if let Some(h) = &st.helper {
@@ -144,6 +177,7 @@ impl IDropTarget_Impl for GridDropTarget_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
+        let Some(_dispatch) = self.begin_dispatch() else { return Ok(()) };
         let mut st = self.st.borrow_mut();
         if let Some(t) = st.target.take() {
             unsafe {
@@ -171,6 +205,13 @@ impl IDropTarget_Impl for GridDropTarget_Impl {
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
+        if effect.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let Some(_dispatch) = self.begin_dispatch() else {
+            unsafe { *effect = DROPEFFECT_NONE };
+            return Ok(());
+        };
         // Make sure we target what is under the cursor right now.
         self.retarget(keys, pt, effect, false);
         let (target, helper) = {
@@ -207,7 +248,7 @@ impl IDropTarget_Impl for GridDropTarget_Impl {
 /// object and the drag image; returns the performed effect.
 pub fn start_drag(owner: HWND, folder: &str, names: &[String]) -> DROPEFFECT {
     let Some(sf) = super::folder_of(folder) else { return DROPEFFECT_NONE };
-    let pidls = super::child_pidls(&sf, owner, names);
+    let Some(pidls) = super::child_pidls(&sf, owner, names) else { return DROPEFFECT_NONE };
     if pidls.is_empty() {
         return DROPEFFECT_NONE;
     }

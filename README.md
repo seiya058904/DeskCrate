@@ -3,7 +3,7 @@
 
 A lean, native Windows desktop organizer written in pure Rust. Grids on your desktop are live views of real folders. They can fold into smart capsules, or move into a drawer so the desktop stays empty.
 
-**[Download v0.1.0](https://github.com/seiya058904/DeskCrate/releases/latest)** · [Source](https://github.com/seiya058904/DeskCrate)
+**[Download v0.2.0](https://github.com/seiya058904/DeskCrate/releases/latest)** · [Source](https://github.com/seiya058904/DeskCrate)
 <!-- project:end -->
 
 <p align="center">
@@ -138,13 +138,13 @@ Keep your active folders pinned right on the wallpaper, fold them into sleek cap
 <a id="footprint"></a>
 ## 📏 Footprint
 
-<sub>Release build on Windows 11, measured with one grid of 53 items.</sub>
+<sub>v0.2.0 Release on Windows 11, median of three runs with one grid of 100 items.</sub>
 
 | Budget | Target | Measured |
 | :--- | :--- | :--- |
-| **Executable** (static CRT, icon included) | `< 5 MB` | **0.95 MB** |
-| **Idle private memory** | `< 20 MB` | **~6 MB** (working set ~1 MB) |
-| **Idle CPU** | `~0` | **0.0 ms over 20 s** |
+| **Executable** (static CRT, icon included) | `< 5 MiB` | **1,030,144 bytes** |
+| **Idle private memory** | `< 20 MiB` | **7.46 MiB** |
+| **Idle CPU** | `~0` | **0.0 ms over 3 s** |
 | **Processes left after exit** | none | **single process, exits cleanly** |
 
 To reproduce these numbers locally, run:
@@ -158,10 +158,10 @@ pwsh scripts/check-budget.ps1 -Build -Launch
 
 **[Get the latest release →](https://github.com/seiya058904/DeskCrate/releases/latest)**
 
-| Current release · v0.1.0 | Download |
+| Current release · v0.2.0 | Download |
 | :--- | :--- |
-| **Windows x64 portable executable** | [deskcrate.exe](https://github.com/seiya058904/DeskCrate/releases/download/v0.1.0/deskcrate.exe) |
-| **File integrity** | [SHA256SUMS.txt](https://github.com/seiya058904/DeskCrate/releases/download/v0.1.0/SHA256SUMS.txt) |
+| **Windows x64 portable executable** | [deskcrate.exe](https://github.com/seiya058904/DeskCrate/releases/download/v0.2.0/deskcrate.exe) |
+| **File integrity** | [SHA256SUMS.txt](https://github.com/seiya058904/DeskCrate/releases/download/v0.2.0/SHA256SUMS.txt) |
 
 1. Download `deskcrate.exe` into any folder and launch it.
 2. On first run, DeskCrate writes a commented `config.toml` next to the executable (or in `%LOCALAPPDATA%\DeskCrate` if the folder is not writable) with default *Desktop* and *Downloads* grids.
@@ -193,14 +193,16 @@ Get-FileHash .\deskcrate.exe -Algorithm SHA256
 <a id="how-it-works"></a>
 ## 🛠️ How It Works
 
-Every window is a plain Win32 window. DWM draws the Mica or Acrylic backdrop, the rounded corners and the border. Direct2D (software rasterization to a shared DIB) and DirectWrite render the content only when something changes, and both renderer and icon caches are released a few seconds after the last paint.
+Every grid is a Win32 window. DWM draws its backdrop, rounded corners and border. Software Direct2D and DirectWrite share a render target, and paint the window's invalidated area directly. DeskCrate releases temporary rendering resources after interaction settles and keeps a bounded cache of icon pixels for reuse.
 
-Nothing runs on a timer or polls while DeskCrate is idle:
+The UI thread waits for messages and directory notifications while idle.
 - Folder changes arrive through `ReadDirectoryChangesW` completion routines.
+- Folder enumeration, icon extraction, Everything requests and filing work run off the UI thread.
 - Hover tracking uses `TrackMouseEvent`.
 - Full-screen detection uses AppBar notifications.
+- Animation wakes at the compositor's refresh cadence while motion is active.
 
-See [docs/AUDIT_AND_PLAN.md](docs/AUDIT_AND_PLAN.md) for the full source audit, architectural rationale, and item-by-item comparison with DeskBox (in Chinese).
+See [the performance audit](docs/PERFORMANCE.md) for Windows measurements and reproduction steps, and [the original architecture audit](docs/AUDIT_AND_PLAN.md) for the design rationale and DeskBox comparison.
 
 <details>
 <summary><strong>⚙️ Build from source</strong></summary>

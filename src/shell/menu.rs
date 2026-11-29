@@ -27,24 +27,45 @@ const ID_LAST: u32 = 0x6FFF;
 /// Our own command ids start here (never overlap the shell range).
 pub const EXTRA_BASE: u32 = 0x7000;
 
+#[derive(Clone)]
+struct ActiveMenu {
+    owner: HWND,
+    menu2: Option<IContextMenu2>,
+    menu3: Option<IContextMenu3>,
+}
+
 thread_local! {
-    static ACTIVE: RefCell<Option<(Option<IContextMenu2>, Option<IContextMenu3>)>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<ActiveMenu>> = const { RefCell::new(None) };
+}
+
+struct MenuScope(Option<ActiveMenu>);
+
+impl MenuScope {
+    fn enter(menu: Option<ActiveMenu>) -> Self {
+        Self(ACTIVE.with(|active| active.replace(menu)))
+    }
+}
+
+impl Drop for MenuScope {
+    fn drop(&mut self) {
+        ACTIVE.with(|active| active.replace(self.0.take()));
+    }
 }
 
 /// Forward owner-window messages to the menu being tracked.
-pub fn handle_menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+pub fn handle_menu_msg(owner: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     if !matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
         return None;
     }
-    let menus = ACTIVE.with(|a| a.borrow().clone())?;
+    let menus = ACTIVE.with(|a| a.borrow().as_ref().filter(|m| m.owner == owner).cloned())?;
     unsafe {
-        if let Some(cm3) = &menus.1 {
+        if let Some(cm3) = &menus.menu3 {
             let mut res = LRESULT(0);
             if cm3.HandleMenuMsg2(msg, wp, lp, Some(&mut res)).is_ok() {
                 return Some(res);
             }
         }
-        if let Some(cm2) = &menus.0
+        if let Some(cm2) = &menus.menu2
             && cm2.HandleMenuMsg(msg, wp, lp).is_ok()
         {
             return Some(LRESULT(0));
@@ -81,7 +102,7 @@ fn context_menu(owner: HWND, folder: &str, names: &[String]) -> Option<IContextM
         if names.is_empty() {
             sf.CreateViewObject::<IContextMenu>(owner).ok()
         } else {
-            let pidls = super::child_pidls(&sf, owner, names);
+            let pidls = super::child_pidls(&sf, owner, names)?;
             if pidls.is_empty() {
                 return None;
             }
@@ -170,12 +191,17 @@ pub fn track(
                 flags |= CMF_EXTENDEDVERBS;
             }
             let _ = cm.QueryContextMenu(menu, pos + u32::from(pos > 0), ID_FIRST, ID_LAST, flags);
-            ACTIVE.with(|a| *a.borrow_mut() = Some((cm.cast().ok(), cm.cast().ok())));
         }
-        let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, owner, None).0 as u32;
+        let cmd = {
+            let _scope = MenuScope::enter(cm.as_ref().map(|cm| ActiveMenu {
+                owner,
+                menu2: cm.cast().ok(),
+                menu3: cm.cast().ok(),
+            }));
+            let _ = SetForegroundWindow(owner);
+            TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, owner, None).0 as u32
+        };
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        ACTIVE.with(|a| *a.borrow_mut() = None);
         let outcome = if cmd == 0 {
             Outcome::Nothing
         } else if cmd >= EXTRA_BASE {
@@ -213,31 +239,39 @@ pub fn invoke_verb(owner: HWND, folder: &str, names: &[String], verb: &str) -> b
     }
 }
 
-/// A plain native popup with only our own items. Returns the chosen id (0 = none).
 /// Lets native popup menus follow the dark app theme, like Explorer does.
 /// Uses uxtheme's `SetPreferredAppMode` (ordinal 135, Windows 10 1903+).
 pub fn enable_dark_menus(dark: bool) {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::core::w;
+    type SetMode = unsafe extern "system" fn(i32) -> i32;
+    type Flush = unsafe extern "system" fn();
+    static MENU_API: std::sync::OnceLock<(Option<SetMode>, Option<Flush>)> = std::sync::OnceLock::new();
     if crate::win::os_build() < 18362 {
         return;
     }
     unsafe {
-        let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return };
-        if let Some(f) = GetProcAddress(ux, PCSTR(135usize as *const u8)) {
-            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+        let (set_mode, flush) = *MENU_API.get_or_init(|| {
+            let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return (None, None) };
+            let set_mode =
+                GetProcAddress(ux, PCSTR(135usize as *const u8)).map(|f| std::mem::transmute::<_, SetMode>(f));
+            let flush = GetProcAddress(ux, PCSTR(136usize as *const u8)).map(|f| std::mem::transmute::<_, Flush>(f));
+            (set_mode, flush)
+        });
+        if let Some(set_mode) = set_mode {
             set_mode(if dark { 2 } else { 3 }); // ForceDark / ForceLight
         }
-        if let Some(f) = GetProcAddress(ux, PCSTR(136usize as *const u8)) {
-            let flush: unsafe extern "system" fn() = std::mem::transmute(f);
+        if let Some(flush) = flush {
             flush();
         }
     }
 }
 
+/// A plain native popup with only our own items. Returns the chosen id (0 = none).
 pub fn track_plain(owner: HWND, pt: POINT, extras: &[Extra]) -> u32 {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
+        let _scope = MenuScope::enter(None);
         append_extras(menu, extras);
         let _ = SetForegroundWindow(owner);
         let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, owner, None).0 as u32;

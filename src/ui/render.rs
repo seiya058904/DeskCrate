@@ -1,14 +1,13 @@
 //! One shared Direct2D renderer for every window.
 //!
-//! A software `ID2D1DCRenderTarget` draws into a single 32-bpp premultiplied
-//! DIB that grows on demand, then `BitBlt`s into the window. The DWM material
-//! shows through transparent pixels. No GPU device or driver is loaded, and the
-//! scratch DIB can be released when idle.
+//! A shared software `ID2D1DCRenderTarget` rasterizes into its own internal
+//! premultiplied bitmap and copies it into the window's paint DC. The DWM
+//! material shows through transparent pixels.
 
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
@@ -20,8 +19,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Layer, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
@@ -32,11 +31,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, HBITMAP, HDC, HGDIOBJ, SRCCOPY, SelectObject,
-};
-use windows::core::{HSTRING, Interface, Result, w};
+use windows::Win32::Graphics::Gdi::HDC;
+use windows::core::{HSTRING, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::layout::RectF;
@@ -64,14 +60,6 @@ pub enum Wrap {
     Multi,
 }
 
-struct Scratch {
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    w: i32,
-    h: i32,
-}
-
 type FormatKey = (u32, i32, Align, Wrap, bool);
 
 struct Inner {
@@ -79,6 +67,8 @@ struct Inner {
     d2d: ID2D1Factory,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
+    dpi: Cell<u32>,
+    layer: OnceCell<ID2D1Layer>,
 }
 
 /// Everything Direct2D/DirectWrite is created lazily and torn down when idle:
@@ -86,11 +76,13 @@ struct Inner {
 /// (measured ~12 MB with CJK labels) that `ClearResources` does not return.
 pub struct Renderer {
     inner: RefCell<Option<Inner>>,
-    generation: std::cell::Cell<u64>,
-    scratch: RefCell<Option<Scratch>>,
+    generation: Cell<u64>,
+    painting: RefCell<()>,
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
     /// Vector icon geometry, keyed by path-data address; tied to the factory.
     geoms: RefCell<HashMap<usize, ID2D1PathGeometry>>,
+    /// Fixed vector fills, tied to the render target.
+    gradients: RefCell<HashMap<usize, ID2D1LinearGradientBrush>>,
     pub ui_font: HSTRING,
     pub icon_font: HSTRING,
 }
@@ -106,10 +98,11 @@ impl Renderer {
         let icon_font = pick_font(&dw, &["Segoe Fluent Icons", "Segoe MDL2 Assets"]);
         Ok(Renderer {
             inner: RefCell::new(None),
-            generation: std::cell::Cell::new(1),
-            scratch: RefCell::new(None),
+            generation: Cell::new(1),
+            painting: RefCell::new(()),
             formats: RefCell::new(HashMap::new()),
             geoms: RefCell::new(HashMap::new()),
+            gradients: RefCell::new(HashMap::new()),
             ui_font,
             icon_font,
         })
@@ -133,16 +126,8 @@ impl Renderer {
             let rt = d2d.CreateDCRenderTarget(&props).ok()?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None).ok()?;
-            Some(Inner { dw, d2d, rt, brush })
+            Some(Inner { dw, d2d, rt, brush, dpi: Cell::new(96), layer: OnceCell::new() })
         }
-    }
-
-    fn parts(&self) -> Option<(IDWriteFactory, ID2D1DCRenderTarget, ID2D1SolidColorBrush)> {
-        let mut inner = self.inner.borrow_mut();
-        if inner.is_none() {
-            *inner = Self::create_inner();
-        }
-        inner.as_ref().map(|i| (i.dw.clone(), i.rt.clone(), i.brush.clone()))
     }
 
     /// Path geometry for SVG path data (cached until the next release).
@@ -203,7 +188,7 @@ impl Renderer {
     }
 
     fn dw(&self) -> Option<IDWriteFactory> {
-        self.parts().map(|p| p.0)
+        self.inner.borrow().as_ref().map(|i| i.dw.clone())
     }
 
     /// Bumped whenever the render target is recreated; device bitmaps from an
@@ -212,77 +197,61 @@ impl Renderer {
         self.generation.get()
     }
 
-    fn ensure_scratch(&self, w: i32, h: i32) -> Option<HDC> {
-        let mut s = self.scratch.borrow_mut();
-        if let Some(sc) = s.as_ref()
-            && sc.w >= w
-            && sc.h >= h
-        {
-            return Some(sc.dc);
-        }
-        let (nw, nh) = match s.as_ref() {
-            Some(sc) => (sc.w.max(w), sc.h.max(h)),
-            None => (w, h),
-        };
-        if let Some(old) = s.take() {
-            free_scratch(old);
-        }
-        unsafe {
-            let dc = CreateCompatibleDC(None);
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: nw,
-                    biHeight: -nh,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-            let old = SelectObject(dc, HGDIOBJ(bmp.0));
-            *s = Some(Scratch { dc, bmp, old, w: nw, h: nh });
-            Some(dc)
-        }
-    }
-
-    /// Frees the scratch bitmap, text formats, render target and factories.
+    /// Frees the text formats, render target and factories.
     /// Callers must also drop any cached `IDWriteTextLayout`s.
     pub fn release(&self) {
-        if let Some(s) = self.scratch.borrow_mut().take() {
-            free_scratch(s);
-        }
         self.formats.borrow_mut().clear();
         self.geoms.borrow_mut().clear();
+        self.gradients.borrow_mut().clear();
         if self.inner.borrow_mut().take().is_some() {
             self.generation.set(self.generation.get() + 1);
         }
     }
 
-    /// Renders one frame of `w`×`h` pixels at `dpi` and copies it to `target`.
-    pub fn paint(&self, target: HDC, w: i32, h: i32, dpi: u32, draw: impl FnOnce(&Canvas)) {
-        if w <= 0 || h <= 0 {
+    /// Draws the dirty rectangle at `dpi`, keeping the canvas in client DIPs.
+    pub fn paint(&self, target: HDC, bounds: RECT, dpi: u32, mut draw: impl FnMut(&Canvas)) {
+        if target.is_invalid() || bounds.right <= bounds.left || bounds.bottom <= bounds.top || dpi == 0 {
             return;
         }
-        let Some((_, rt, brush)) = self.parts() else { return };
-        let Some(dc) = self.ensure_scratch(w, h) else { return };
-        let bounds = RECT { left: 0, top: 0, right: w, bottom: h };
-        unsafe {
-            if rt.BindDC(dc, &bounds).is_err() {
-                return;
+        let Ok(_painting) = self.painting.try_borrow_mut() else { return };
+        let unit = 96.0 / dpi as f32;
+        let origin = Matrix3x2 { M31: -(bounds.left as f32) * unit, M32: -(bounds.top as f32) * unit, ..IDENTITY };
+        for _ in 0..2 {
+            if self.inner.borrow().is_none() {
+                *self.inner.borrow_mut() = Self::create_inner();
             }
-            rt.SetDpi(dpi as f32, dpi as f32);
-            rt.BeginDraw();
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            let canvas = Canvas { r: self, rt: rt.clone(), brush, dpi };
-            draw(&canvas);
-            if rt.EndDraw(None, None).is_err() {
-                crate::log!("render: EndDraw failed");
+            let inner = self.inner.borrow();
+            let Some(i) = inner.as_ref() else { return };
+            let result = unsafe {
+                if i.dpi.replace(dpi) != dpi {
+                    i.rt.SetDpi(dpi as f32, dpi as f32);
+                }
+                i.rt.BindDC(target, &bounds).and_then(|()| {
+                    i.rt.BeginDraw();
+                    i.rt.SetTransform(&origin);
+                    i.rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                    let dirty = RectF::new(
+                        bounds.left as f32 * unit,
+                        bounds.top as f32 * unit,
+                        bounds.right as f32 * unit,
+                        bounds.bottom as f32 * unit,
+                    );
+                    let canvas = Canvas { r: self, rt: &i.rt, brush: &i.brush, layer: &i.layer, origin, dirty, dpi };
+                    draw(&canvas);
+                    i.rt.EndDraw(None, None)
+                })
+            };
+            match result {
+                Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+                    drop(inner);
+                    self.release();
+                }
+                Err(err) => {
+                    crate::log!("render: {err:?}");
+                    return;
+                }
+                Ok(()) => return,
             }
-            let _ = BitBlt(target, 0, 0, w, h, Some(dc), 0, 0, SRCCOPY);
         }
     }
 
@@ -354,14 +323,6 @@ impl Renderer {
     }
 }
 
-fn free_scratch(s: Scratch) {
-    unsafe {
-        SelectObject(s.dc, s.old);
-        let _ = DeleteObject(HGDIOBJ(s.bmp.0));
-        let _ = DeleteDC(s.dc);
-    }
-}
-
 fn pick_font(dw: &IDWriteFactory, names: &[&str]) -> HSTRING {
     unsafe {
         let mut coll = None;
@@ -385,20 +346,23 @@ const IDENTITY: Matrix3x2 = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, 
 /// Drawing API handed to window painters (coordinates in DIP).
 pub struct Canvas<'a> {
     r: &'a Renderer,
-    rt: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
+    rt: &'a ID2D1DCRenderTarget,
+    brush: &'a ID2D1SolidColorBrush,
+    layer: &'a OnceCell<ID2D1Layer>,
+    origin: Matrix3x2,
+    pub dirty: RectF,
     pub dpi: u32,
 }
 
 impl Canvas<'_> {
     fn brush(&self, c: Rgba) -> &ID2D1SolidColorBrush {
         unsafe { self.brush.SetColor(&c.d2d()) };
-        &self.brush
+        self.brush
     }
 
     /// Target for device bitmaps, plus its generation.
-    pub fn bitmap_target(&self) -> (ID2D1RenderTarget, u64) {
-        (self.rt.cast().expect("render target"), self.r.generation())
+    pub fn bitmap_target(&self) -> (&ID2D1RenderTarget, u64) {
+        (self.rt, self.r.generation())
     }
 
     pub fn renderer(&self) -> &Renderer {
@@ -444,7 +408,12 @@ impl Canvas<'_> {
     /// around the centre of `bounds` (used for fold transitions). Pair with `pop_group`.
     pub fn push_group(&self, bounds: RectF, opacity: f32, dy: f32, scale: f32) -> bool {
         unsafe {
-            let Ok(layer) = self.rt.CreateLayer(None) else { return false };
+            if self.layer.get().is_none()
+                && let Ok(layer) = self.rt.CreateLayer(None)
+            {
+                let _ = self.layer.set(layer);
+            }
+            let Some(layer) = self.layer.get() else { return false };
             let params = D2D1_LAYER_PARAMETERS {
                 contentBounds: rect(bounds),
                 geometricMask: std::mem::ManuallyDrop::new(None),
@@ -454,15 +423,15 @@ impl Canvas<'_> {
                 opacityBrush: std::mem::ManuallyDrop::new(None),
                 layerOptions: D2D1_LAYER_OPTIONS_NONE,
             };
-            self.rt.PushLayer(&params, &layer);
+            self.rt.PushLayer(&params, layer);
             let (cx, cy) = ((bounds.l + bounds.r) / 2.0, (bounds.t + bounds.b) / 2.0);
             let m = Matrix3x2 {
                 M11: scale,
                 M12: 0.0,
                 M21: 0.0,
                 M22: scale,
-                M31: cx - cx * scale,
-                M32: cy - cy * scale + dy,
+                M31: cx - cx * scale + self.origin.M31,
+                M32: cy - cy * scale + dy + self.origin.M32,
             };
             self.rt.SetTransform(&m);
         }
@@ -511,13 +480,13 @@ impl Canvas<'_> {
 
     pub fn pop_group(&self) {
         unsafe {
-            self.rt.SetTransform(&IDENTITY);
+            self.rt.SetTransform(&self.origin);
             self.rt.PopLayer();
         }
     }
 
     /// Draws a multi-layer vector icon (viewBox `size`×`size`) into `r`.
-    pub fn vector(&self, layers: &[crate::ui::vector::Layer], size: f32, r: RectF) {
+    pub fn vector(&self, layers: &'static [crate::ui::vector::Layer], size: f32, r: RectF) {
         self.vector_at(layers, r.w() / size, r.l, r.t, Rgba::argb(0));
     }
 
@@ -531,7 +500,7 @@ impl Canvas<'_> {
         self.vector_at(g.layers, k, ox, oy, color);
     }
 
-    fn vector_at(&self, layers: &[crate::ui::vector::Layer], k: f32, ox: f32, oy: f32, color: Rgba) {
+    fn vector_at(&self, layers: &'static [crate::ui::vector::Layer], k: f32, ox: f32, oy: f32, color: Rgba) {
         use crate::ui::vector::Fill;
         let mut cur = IDENTITY;
         unsafe { self.rt.GetTransform(&mut cur) };
@@ -550,22 +519,30 @@ impl Canvas<'_> {
                 match layer.fill {
                     Fill::Current => self.rt.FillGeometry(&geom, self.brush(color), None),
                     Fill::Linear { from, to, stops } => {
-                        let st: Vec<D2D1_GRADIENT_STOP> = stops
-                            .iter()
-                            .map(|&(pos, c)| D2D1_GRADIENT_STOP { position: pos, color: Rgba::argb(c).d2d() })
-                            .collect();
-                        let Ok(coll) =
-                            self.rt.CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-                        else {
-                            continue;
+                        let mut gradients = self.r.gradients.borrow_mut();
+                        let b = match gradients.entry(std::ptr::from_ref(layer) as usize) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let st: Vec<D2D1_GRADIENT_STOP> = stops
+                                    .iter()
+                                    .map(|&(pos, c)| D2D1_GRADIENT_STOP { position: pos, color: Rgba::argb(c).d2d() })
+                                    .collect();
+                                let Ok(coll) =
+                                    self.rt.CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                                else {
+                                    continue;
+                                };
+                                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                    startPoint: pt(from.0, from.1),
+                                    endPoint: pt(to.0, to.1),
+                                };
+                                let Ok(brush) = self.rt.CreateLinearGradientBrush(&props, None, &coll) else {
+                                    continue;
+                                };
+                                e.insert(brush)
+                            }
                         };
-                        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                            startPoint: Vector2 { X: from.0, Y: from.1 },
-                            endPoint: Vector2 { X: to.0, Y: to.1 },
-                        };
-                        if let Ok(b) = self.rt.CreateLinearGradientBrush(&props, None, &coll) {
-                            self.rt.FillGeometry(&geom, &b, None);
-                        }
+                        self.rt.FillGeometry(&geom, &*b, None);
                     }
                 }
             }
@@ -642,5 +619,170 @@ pub fn invalidate(hwnd: HWND) {
     }
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+pub fn invalidate_area(hwnd: HWND, area: &RECT) {
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), Some(area), false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GdiFlush, HBITMAP, HGDIOBJ, SelectObject,
+    };
+
+    const W: i32 = 240;
+    const H: i32 = 160;
+
+    struct Dib {
+        dc: HDC,
+        bitmap: HBITMAP,
+        previous: HGDIOBJ,
+        bits: *const u32,
+        width: i32,
+    }
+
+    impl Dib {
+        fn new(width: i32, height: i32) -> Self {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            unsafe {
+                let dc = CreateCompatibleDC(None);
+                assert!(!dc.is_invalid());
+                let mut bits = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
+                Self { dc, bitmap, previous, bits: bits.cast(), width }
+            }
+        }
+
+        fn pixel(&self, x: i32, y: i32) -> u32 {
+            unsafe { *self.bits.add((y * self.width + x) as usize) }
+        }
+    }
+
+    impl Drop for Dib {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SelectObject(self.dc, self.previous);
+                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_dc_paint_preserves_client_coordinates_and_alpha() {
+        let renderer = Renderer::new().unwrap();
+        for dpi in [96, 120, 144, 168, 192] {
+            let whole = Dib::new(W, H);
+            let dirty = Dib::new(W, H);
+            let client = RECT { left: 0, top: 0, right: W, bottom: H };
+            let patch = RECT { left: 23, top: 17, right: W - 13, bottom: H - 10 };
+            let draw = |cv: &Canvas| {
+                cv.fill_rect(RectF::new(5.0, 3.0, 92.0, 72.0), Rgba::argb(0x80FE8040));
+                let group = RectF::new(30.0, 24.0, 80.0, 67.0);
+                assert!(cv.push_group(group, 0.7, 2.0, 0.96));
+                cv.vector(crate::ui::vector::LAPTOP, 20.0, RectF::new(40.0, 32.0, 70.0, 62.0));
+                cv.pop_group();
+                cv.fill_rect(RectF::new(70.0, 49.0, 115.0, 73.0), Rgba::argb(0x50FFFF00));
+            };
+            renderer.paint(whole.dc, client, dpi, draw);
+            renderer.paint(dirty.dc, patch, dpi, draw);
+            unsafe {
+                let _ = GdiFlush();
+            }
+
+            let alpha = dirty.pixel(29, 27);
+            assert_eq!(alpha, 0x807F4020, "DPI {dpi}, premultiplied BGRA");
+            assert_eq!(dirty.pixel(patch.left - 1, patch.top), 0, "DPI {dpi}, outside the dirty region");
+            let mut max_channel_difference = 0;
+            for y in patch.top..patch.bottom {
+                for x in patch.left..patch.right {
+                    let a = whole.pixel(x, y).to_le_bytes();
+                    let b = dirty.pixel(x, y).to_le_bytes();
+                    max_channel_difference =
+                        max_channel_difference.max(a.into_iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap());
+                }
+            }
+            // The translated device-space transform can round antialias coverage differently.
+            assert!(max_channel_difference <= 8, "DPI {dpi}, maximum channel difference {max_channel_difference}");
+        }
+    }
+
+    /// Isolates raster/transfer cost from Shell, message dispatch and compositor pacing.
+    #[test]
+    #[ignore = "run with cargo test --release raster_transfer_profile -- --ignored --nocapture"]
+    fn raster_transfer_profile() {
+        use std::time::Instant;
+        use windows::Win32::Graphics::Gdi::{BitBlt, SRCCOPY};
+
+        for (w, h) in [(560, 800), (1280, 840), (2560, 1440)] {
+            let scratch = Dib::new(w, h);
+            let dest = Dib::new(w, h);
+            let dpi = 168;
+            let full = RECT { left: 0, top: 0, right: w, bottom: h };
+            let patch = RECT { top: h - 80, ..full };
+            let old = Renderer::new().unwrap();
+            let direct = Renderer::new().unwrap();
+            let dirty = Renderer::new().unwrap();
+            let draw = |cv: &Canvas| {
+                let px_to_dip = 96.0 / dpi as f32;
+                cv.fill_round(
+                    RectF::new(0.0, 0.0, w as f32 * px_to_dip, h as f32 * px_to_dip),
+                    8.0,
+                    Rgba::argb(0x55909090),
+                );
+                for i in 0..12 {
+                    let r = RectF::new(12.0 + i as f32 * 22.0, 12.0, 32.0 + i as f32 * 22.0, 32.0);
+                    cv.vector(crate::ui::vector::LAPTOP, 20.0, r);
+                }
+            };
+            let mut samples: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(300));
+            for pass in 0..330 {
+                for offset in 0..3 {
+                    let path = (pass + offset) % 3;
+                    let start = Instant::now();
+                    match path {
+                        0 => {
+                            old.paint(scratch.dc, full, dpi, draw);
+                            unsafe { BitBlt(dest.dc, 0, 0, w, h, Some(scratch.dc), 0, 0, SRCCOPY).unwrap() };
+                        }
+                        1 => direct.paint(dest.dc, full, dpi, draw),
+                        _ => dirty.paint(dest.dc, patch, dpi, draw),
+                    }
+                    unsafe {
+                        let _ = GdiFlush();
+                    }
+                    if pass >= 30 {
+                        samples[path].push(start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+            }
+            for (name, samples) in ["two copies", "direct", "dirty (80 px)"].into_iter().zip(&mut samples) {
+                samples.sort_unstable_by(f64::total_cmp);
+                println!(
+                    "{w}x{h} {name:>13}: P50 {:.3} ms, P95 {:.3} ms, P99 {:.3} ms",
+                    samples[149], samples[284], samples[296]
+                );
+            }
+        }
     }
 }

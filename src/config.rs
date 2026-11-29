@@ -2,7 +2,11 @@
 //! the user's comments and layout). Unknown keys are ignored, bad values fall back
 //! to defaults, so a typo never prevents start-up.
 
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
@@ -175,7 +179,18 @@ fn f32_in(item: Option<&Item>, default: f32, lo: f32, hi: f32) -> f32 {
 }
 
 fn u32_in(item: Option<&Item>, default: u32, lo: u32, hi: u32) -> u32 {
-    item.and_then(|v| v.as_integer()).map(|v| (v.max(0) as u32).clamp(lo, hi)).unwrap_or(default)
+    item.and_then(|v| v.as_integer()).map(|v| v.clamp(lo.into(), hi.into()) as u32).unwrap_or(default)
+}
+
+fn grid_path(table: &Table) -> Option<&str> {
+    table.get("path").and_then(Item::as_str).filter(|p| !p.trim().is_empty())
+}
+
+fn set_field(table: &mut Table, key: &str, mut item: Item) {
+    if let (Some(old), Some(new)) = (table.get(key).and_then(Item::as_value), item.as_value_mut()) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    table.insert(key, item);
 }
 
 fn bool_or(item: Option<&Item>, default: bool) -> bool {
@@ -308,10 +323,7 @@ pub fn parse(doc: &DocumentMut) -> Config {
     if let Some(aot) = root.get("grid").and_then(Item::as_array_of_tables) {
         for t in aot.iter() {
             let item = |k: &str| t.get(k);
-            let path = str_or(item("path"), "");
-            if path.trim().is_empty() {
-                continue;
-            }
+            let Some(path) = grid_path(t) else { continue };
             let rect = match (as_f32(item("x")), as_f32(item("y")), as_f32(item("w")), as_f32(item("h"))) {
                 (Some(x), Some(y), Some(w), Some(h)) if [x, y, w, h].iter().all(|v| v.is_finite()) => {
                     Some([x, y, w.max(crate::theme::MIN_W), h.max(crate::theme::MIN_H)])
@@ -320,9 +332,9 @@ pub fn parse(doc: &DocumentMut) -> Config {
             };
             let id = str_or(item("id"), "");
             grids.push(GridCfg {
-                id: if id.is_empty() { format!("grid{}", grids.len() + 1) } else { id },
+                id,
                 title: str_or(item("title"), ""),
-                path,
+                path: path.to_owned(),
                 monitor: str_or(item("monitor"), ""),
                 rect,
                 collapse: enum_or(
@@ -338,19 +350,23 @@ pub fn parse(doc: &DocumentMut) -> Config {
                 // `locked` is the pre-split key: it still locks both.
                 lock_position: bool_or(item("lock_position"), bool_or(item("locked"), false)),
                 lock_size: bool_or(item("lock_size"), bool_or(item("locked"), false)),
-                icon_size: item("icon_size")
-                    .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
-                    .map(|v| (v as f32).clamp(16.0, 96.0)),
+                icon_size: as_f32(item("icon_size")).filter(|n| n.is_finite()).map(|n| n.clamp(16.0, 96.0)),
             });
         }
     }
     // De-duplicate ids so window lookups stay unambiguous.
-    let mut seen = std::collections::HashSet::new();
+    let reserved: HashSet<_> = grids.iter().filter(|g| !g.id.is_empty()).map(|g| g.id.clone()).collect();
+    let mut seen = HashSet::new();
     for (i, g) in grids.iter_mut().enumerate() {
-        if !seen.insert(g.id.clone()) {
-            g.id = format!("{}-{}", g.id, i + 1);
-            seen.insert(g.id.clone());
+        if !g.id.is_empty() && seen.insert(g.id.clone()) {
+            continue;
         }
+        let base = if g.id.is_empty() { format!("grid{}", i + 1) } else { format!("{}-{}", g.id, i + 1) };
+        g.id = if !reserved.contains(&base) && seen.insert(base.clone()) {
+            base
+        } else {
+            (2..).map(|n| format!("{base}-{n}")).find(|id| !reserved.contains(id) && seen.insert(id.clone())).unwrap()
+        };
     }
     let sort = parse_sort(root);
     Config { general, appearance, capsule, drawer, sort, grids }
@@ -384,7 +400,8 @@ pub struct ConfigStore {
     pub path: PathBuf,
     pub doc: DocumentMut,
     pub cfg: Config,
-    last_hash: u64,
+    last_hash: Option<u64>,
+    writable: bool,
 }
 
 impl ConfigStore {
@@ -406,33 +423,48 @@ impl ConfigStore {
     pub fn load_or_create(path: PathBuf) -> Self {
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
-            Err(_) => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let t = default_template();
                 if let Err(e) = write_atomic(&path, t.as_bytes()) {
                     crate::log!("config: cannot write default ({e})");
                 }
                 t
             }
+            Err(e) => {
+                crate::log!("config: cannot read ({e})");
+                let doc = DocumentMut::new();
+                return ConfigStore { path, cfg: parse(&doc), doc, last_hash: None, writable: false };
+            }
         };
+        let mut writable = true;
         let doc = text.parse::<DocumentMut>().unwrap_or_else(|e| {
             crate::log!("config: parse error, using defaults: {e}");
+            writable = false;
             DocumentMut::new()
         });
         let cfg = parse(&doc);
-        let mut store = ConfigStore { path, doc, cfg, last_hash: fnv1a(text.as_bytes()) };
+        let mut store = ConfigStore { path, doc, cfg, last_hash: Some(fnv1a(text.as_bytes())), writable };
         store.ensure_ids();
         store
     }
 
     /// Re-reads the file. Returns `Ok(true)` when the content changed and parsed.
     pub fn reload_if_changed(&mut self) -> Result<bool, String> {
-        let text = std::fs::read_to_string(&self.path).map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(&self.path).map_err(|e| {
+            self.writable = false;
+            self.last_hash = None;
+            e.to_string()
+        })?;
         let h = fnv1a(text.as_bytes());
-        if h == self.last_hash {
+        if Some(h) == self.last_hash {
             return Ok(false);
         }
-        self.last_hash = h;
-        let doc = text.parse::<DocumentMut>().map_err(|e| e.to_string())?;
+        self.last_hash = Some(h);
+        let doc = text.parse::<DocumentMut>().map_err(|e| {
+            self.writable = false;
+            e.to_string()
+        })?;
+        self.writable = true;
         self.cfg = parse(&doc);
         self.doc = doc;
         self.ensure_ids();
@@ -440,12 +472,19 @@ impl ConfigStore {
     }
 
     pub fn save(&mut self) {
-        let text = self.doc.to_string();
-        self.last_hash = fnv1a(text.as_bytes());
-        if let Err(e) = write_atomic(&self.path, text.as_bytes()) {
-            crate::log!("config: save failed: {e}");
-        }
         self.cfg = parse(&self.doc);
+        if !self.writable {
+            crate::log!("config: skipping write while the on-disk configuration is unreadable");
+            return;
+        }
+        let text = self.doc.to_string();
+        let hash = fnv1a(text.as_bytes());
+        if Some(hash) != self.last_hash {
+            match write_atomic(&self.path, text.as_bytes()) {
+                Ok(()) => self.last_hash = Some(hash),
+                Err(e) => crate::log!("config: save failed: {e}"),
+            }
+        }
     }
 
     fn grid_table_mut(&mut self, id: &str) -> Option<&mut Table> {
@@ -460,11 +499,9 @@ impl ConfigStore {
     fn ensure_ids(&mut self) {
         let mut changed = false;
         if let Some(aot) = self.doc.get_mut("grid").and_then(Item::as_array_of_tables_mut) {
-            for (i, t) in aot.iter_mut().enumerate() {
-                if t.get("id").and_then(|v| v.as_str()).is_none_or(str::is_empty)
-                    && let Some(g) = self.cfg.grids.get(i)
-                {
-                    t.insert("id", value(g.id.clone()));
+            for (t, g) in aot.iter_mut().filter(|t| grid_path(t).is_some()).zip(&self.cfg.grids) {
+                if t.get("id").and_then(Item::as_str) != Some(&g.id) {
+                    set_field(t, "id", value(g.id.clone()));
                     changed = true;
                 }
             }
@@ -477,25 +514,24 @@ impl ConfigStore {
     pub fn set_grid_rect(&mut self, id: &str, monitor: &str, r: [f32; 4]) {
         let round = |v: f32| ((v * 10.0).round() / 10.0) as f64;
         if let Some(t) = self.grid_table_mut(id) {
-            t.insert("monitor", value(monitor));
-            t.insert("x", value(round(r[0])));
-            t.insert("y", value(round(r[1])));
-            t.insert("w", value(round(r[2])));
-            t.insert("h", value(round(r[3])));
+            set_field(t, "monitor", value(monitor));
+            for (field, v) in ["x", "y", "w", "h"].into_iter().zip(r) {
+                set_field(t, field, value(round(v)));
+            }
         }
         self.save();
     }
 
     pub fn set_grid_flag(&mut self, id: &str, key: &str, v: bool) {
         if let Some(t) = self.grid_table_mut(id) {
-            t.insert(key, value(v));
+            set_field(t, key, value(v));
         }
         self.save();
     }
 
     pub fn set_grid_value(&mut self, id: &str, key: &str, v: Item) {
         if let Some(t) = self.grid_table_mut(id) {
-            t.insert(key, v);
+            set_field(t, key, v);
         }
         self.save();
     }
@@ -509,7 +545,7 @@ impl ConfigStore {
 
     pub fn set_grid_str(&mut self, id: &str, key: &str, v: &str) {
         if let Some(t) = self.grid_table_mut(id) {
-            t.insert(key, value(v));
+            set_field(t, key, value(v));
         }
         self.save();
     }
@@ -519,7 +555,7 @@ impl ConfigStore {
             self.doc.insert(table, Item::Table(Table::new()));
         }
         if let Some(t) = self.doc.get_mut(table).and_then(Item::as_table_mut) {
-            t.insert(key, Item::Value(v));
+            set_field(t, key, Item::Value(v));
         }
         self.save();
     }
@@ -550,17 +586,35 @@ impl ConfigStore {
 }
 
 fn dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(".deskcrate-write-probe");
-    let ok = std::fs::write(&probe, b"").is_ok();
-    let _ = std::fs::remove_file(&probe);
-    ok
+    let Ok((probe, file)) = create_temp(dir) else { return false };
+    drop(file);
+    std::fs::remove_file(probe).is_ok()
 }
 
-/// Write to a temp file, then replace — a crash never leaves a half-written config.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+fn create_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".deskcrate-{}-{n}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Replaces the configuration only after its complete contents are written.
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let (tmp, mut file) = create_temp(dir)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 fn toml_literal(s: &str) -> String {
@@ -688,8 +742,29 @@ path = ""
 
     #[test]
     fn duplicate_ids_are_made_unique() {
-        let doc: DocumentMut = "[[grid]]\nid='a'\npath='x'\n[[grid]]\nid='a'\npath='y'\n".parse().unwrap();
-        let c = parse(&doc);
-        assert_ne!(c.grids[0].id, c.grids[1].id);
+        let doc: DocumentMut = "[[grid]]\nid='a'\npath='x'\n[[grid]]\nid='a' # keep\npath='y'\n[[grid]]\npath=''\n[[grid]]\nid='a-2'\npath='z'\n[[grid]]\npath='w'\n".parse().unwrap();
+        let cfg = parse(&doc);
+        let ids: Vec<_> = cfg.grids.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, ["a", "a-2-2", "a-2", "grid4"]);
+        let mut store = ConfigStore { path: PathBuf::new(), doc, cfg, last_hash: None, writable: false };
+        store.ensure_ids();
+        assert_eq!(store.grid_table_mut("grid4").unwrap().get("path").unwrap().as_str(), Some("w"));
+        assert!(store.doc.to_string().contains("# keep"));
+    }
+
+    #[test]
+    fn invalid_config_survives_an_in_app_save() {
+        let (path, mut file) = create_temp(&std::env::temp_dir()).unwrap();
+        let invalid = "[general\nhello = \"broken\"";
+        file.write_all(invalid.as_bytes()).unwrap();
+        drop(file);
+        let mut store = ConfigStore::load_or_create(path.clone());
+        store.set_value("general", "autostart", true.into());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        std::fs::write(&path, "[general]\nautostart = false # keep\n").unwrap();
+        assert_eq!(store.reload_if_changed(), Ok(true));
+        store.set_value("general", "autostart", true.into());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[general]\nautostart = true # keep\n");
+        std::fs::remove_file(path).unwrap();
     }
 }

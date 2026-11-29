@@ -79,12 +79,13 @@ pub fn set_log_enabled(enabled: bool) {
     LOG_ENABLED.store(enabled || cfg!(debug_assertions), Ordering::Relaxed);
 }
 
+pub fn log_enabled() -> bool {
+    LOG_ENABLED.load(Ordering::Relaxed)
+}
+
 pub fn log_line(msg: &str) {
     let w = wide(&format!("[DeskCrate] {msg}\n"));
     unsafe { OutputDebugStringW(PCWSTR(w.as_ptr())) };
-    if !LOG_ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
     if let Some(path) = LOG_PATH.get() {
         // Keep the log bounded: truncate when it grows past 1 MB.
         let truncate = std::fs::metadata(path).map(|m| m.len() > 1 << 20).unwrap_or(false);
@@ -117,6 +118,9 @@ pub fn mem_mb() -> (f64, f64) {
 }
 
 pub fn log_mem(stage: &str) {
+    if !log_enabled() {
+        return;
+    }
     let (p, w) = mem_mb();
     log_line(&format!("mem[{stage}] private={p:.1}MB ws={w:.1}MB"));
 }
@@ -127,5 +131,9 @@ pub fn tick_ms() -> u64 {
 
 #[macro_export]
 macro_rules! log {
-    ($($arg:tt)*) => { $crate::util::log_line(&format!($($arg)*)) };
+    ($($arg:tt)*) => {
+        if $crate::util::log_enabled() {
+            $crate::util::log_line(&format!($($arg)*));
+        }
+    };
 }

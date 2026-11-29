@@ -16,7 +16,7 @@ mod ui;
 mod util;
 mod win;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -25,7 +25,7 @@ use windows::core::w;
 
 fn main() {
     // One instance per user session; a second launch pings the first and exits.
-    let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\DeskCrate.SingleInstance")) };
+    let Ok(mutex) = (unsafe { CreateMutexW(None, false, w!("Local\\DeskCrate.SingleInstance")) }) else { return };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         if let Ok(h) = unsafe { FindWindowW(app::HOST_CLASS, None) } {
             let cds = COPYDATASTRUCT { dwData: 1, cbData: 0, lpData: std::ptr::null_mut() };
@@ -41,10 +41,16 @@ fn main() {
                 );
             }
         }
+        unsafe {
+            let _ = CloseHandle(mutex);
+        }
         return;
     }
 
     if unsafe { OleInitialize(None) }.is_err() {
+        unsafe {
+            let _ = CloseHandle(mutex);
+        }
         return;
     }
     // Tooltip class (comctl32 v6 via the manifest).
@@ -57,8 +63,10 @@ fn main() {
     }
     let config_path = config::ConfigStore::locate();
     util::init_log(config_path.with_file_name("deskcrate.log"), false);
-    util::log_line(&format!("DeskCrate {} starting (build {})", env!("CARGO_PKG_VERSION"), win::os_build()));
     let code = app::run(config_path);
-    unsafe { OleUninitialize() };
+    unsafe {
+        OleUninitialize();
+        let _ = CloseHandle(mutex);
+    }
     std::process::exit(code);
 }

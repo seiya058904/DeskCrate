@@ -137,11 +137,12 @@ pub fn to_screen(m: &Monitor, r: [f32; 4]) -> RECT {
     let wh = m.work.bottom - m.work.top;
     let w = ((r[2] * s).round() as i32).clamp(1, ww.max(1));
     let h = ((r[3] * s).round() as i32).clamp(1, wh.max(1));
-    let mut x = m.work.left + (r[0] * s).round() as i32;
-    let mut y = m.work.top + (r[1] * s).round() as i32;
+    let mut x = m.work.left.saturating_add((r[0] * s).round() as i32);
+    let mut y = m.work.top.saturating_add((r[1] * s).round() as i32);
     let keep = (40.0 * s) as i32;
-    x = x.clamp(m.work.left - w + keep, m.work.right - keep);
-    y = y.clamp(m.work.top, m.work.bottom - keep);
+    let visible_w = keep.min(w).min(ww.max(0));
+    x = x.clamp(m.work.left - w + visible_w, m.work.right - visible_w);
+    y = y.clamp(m.work.top, m.work.bottom - keep.min(wh.max(0)));
     RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 

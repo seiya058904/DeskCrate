@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{collections::HashSet, os::windows::fs::MetadataExt};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rule {
@@ -64,6 +65,26 @@ pub struct Move {
     pub rule: String,
     pub from: PathBuf,
     pub to: PathBuf,
+    source: Option<SourceVersion>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SourceVersion {
+    attributes: u32,
+    created: u64,
+    modified: u64,
+    len: u64,
+}
+
+impl From<&std::fs::Metadata> for SourceVersion {
+    fn from(meta: &std::fs::Metadata) -> Self {
+        Self {
+            attributes: meta.file_attributes(),
+            created: meta.creation_time(),
+            modified: meta.last_write_time(),
+            len: meta.file_size(),
+        }
+    }
 }
 
 #[derive(Default, Debug)]
@@ -80,15 +101,15 @@ const PARTIAL: &[&str] =
     &["crdownload", "part", "partial", "download", "tmp", "temp", "opdownload", "!ut", "aria2", "xltd", "td", "bc!"];
 
 /// In-progress downloads, Office lock files and temp files are never touched.
-pub fn is_transient(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    if lower.starts_with("~$") || lower.starts_with(".~") || lower == "desktop.ini" || lower == "thumbs.db" {
+fn is_transient(name: &str) -> bool {
+    if name.starts_with("~$")
+        || name.starts_with(".~")
+        || name.eq_ignore_ascii_case("desktop.ini")
+        || name.eq_ignore_ascii_case("thumbs.db")
+    {
         return true;
     }
-    match lower.rsplit_once('.') {
-        Some((_, ext)) => PARTIAL.contains(&ext),
-        None => false,
-    }
+    name.rsplit_once('.').is_some_and(|(_, ext)| PARTIAL.iter().any(|p| p.eq_ignore_ascii_case(ext)))
 }
 
 fn ext_of(name: &str) -> String {
@@ -129,41 +150,88 @@ pub fn unique_dest(dir: &Path, name: &str, exists: impl Fn(&Path) -> bool) -> Op
     (2..1000).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !exists(p))
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    norm(a) == norm(b)
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().trim_end_matches('\\').to_lowercase()
+}
+
+/// Canonicalise the existing portion even when a rule will create its target.
+fn normalize_dir(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for parent in path.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(parent) {
+            return real.join(path.strip_prefix(parent).unwrap());
+        }
+    }
+    path
 }
 
 /// Builds the move plan for every watched folder (reads directories only).
 pub fn plan(cfg: &SortCfg, expand: impl Fn(&str) -> String) -> Vec<Move> {
     let now = now_unix();
     let settle = cfg.settle_seconds as u64;
+    let targets: Vec<_> = cfg
+        .rules
+        .iter()
+        .filter(|rule| rule.is_meaningful())
+        .filter_map(|rule| {
+            let target = PathBuf::from(expand(&rule.target));
+            if target.as_os_str().is_empty() {
+                return None;
+            }
+            let target = std::path::absolute(target).ok()?;
+            let normalized = normalize_dir(&target);
+            let target_key = path_key(&normalized);
+            Some((rule, target, target_key))
+        })
+        .collect();
     let mut moves = Vec::new();
-    let mut claimed: Vec<PathBuf> = Vec::new();
+    let mut claimed: HashSet<String> = HashSet::new();
+    let mut visited = HashSet::new();
     for w in &cfg.watch {
         let dir = PathBuf::from(expand(w));
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(dir) = std::path::absolute(dir) else { continue };
+        let real_dir = normalize_dir(&dir);
+        let dir_key = path_key(&real_dir);
+        if !visited.insert(dir_key.clone()) {
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let attrs = std::os::windows::fs::MetadataExt::file_attributes(&meta);
+            let attrs = meta.file_attributes();
+            // Junctions/symlinks can point back into the watched root or outside it.
+            if attrs & 0x400 != 0 {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else { continue };
             let modified = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(now);
-            let c =
-                Candidate { name: name.clone(), is_dir: meta.is_dir(), modified, hidden_or_system: attrs & 0x6 != 0 };
+            let c = Candidate { name, is_dir: meta.is_dir(), modified, hidden_or_system: attrs & 0x6 != 0 };
             let Some(rule) = rule_for(&c, cfg, now, settle) else { continue };
-            let target = PathBuf::from(expand(&rule.target));
-            if same_dir(&target, &dir) || target.starts_with(entry.path()) {
+            let Some((_, target, target_key)) = targets.iter().find(|(key, _, _)| std::ptr::eq(*key, rule)) else {
+                continue;
+            };
+            if &dir_key == target_key
+                || (c.is_dir && {
+                    let from_key = path_key(&real_dir.join(&c.name));
+                    &from_key == target_key
+                        || target_key.strip_prefix(&from_key).is_some_and(|suffix| suffix.starts_with('\\'))
+                })
+            {
                 continue;
             }
-            let dest = unique_dest(&target, &name, |p| p.exists() || claimed.iter().any(|c| c == p));
+            let key = |p: &Path| format!("{target_key}\\{}", p.file_name().unwrap().to_string_lossy().to_lowercase());
+            let dest = unique_dest(target, &c.name, |p| claimed.contains(&key(p)) || p.exists());
             if let Some(to) = dest {
-                claimed.push(to.clone());
-                moves.push(Move { rule: rule.name.clone(), from: entry.path(), to });
+                claimed.insert(key(&to));
+                moves.push(Move { rule: rule.name.clone(), from: entry.path(), to, source: Some((&meta).into()) });
             }
         }
     }
@@ -184,12 +252,106 @@ fn move_no_replace(from: &Path, to: &Path) -> Result<(), String> {
     }
 }
 
-/// Executes a plan and appends the successful moves to the undo journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId(u32, u64, u64);
+
+impl FileId {
+    fn read(path: &Path) -> windows::core::Result<Self> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+            OPEN_EXISTING,
+        };
+        use windows::core::HSTRING;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            let h = CreateFileW(
+                &HSTRING::from(path.as_os_str()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_DELETE | FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )?;
+            let result = GetFileInformationByHandle(h, &mut info);
+            let _ = CloseHandle(h);
+            result?;
+        }
+        let t = info.ftCreationTime;
+        Ok(Self(
+            info.dwVolumeSerialNumber,
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime),
+        ))
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        let (volume, rest) = s.split_once(':')?;
+        let (index, created) = rest.split_once(':')?;
+        Some(Self(volume.parse().ok()?, index.parse().ok()?, created.parse().ok()?))
+    }
+}
+
+impl std::fmt::Display for FileId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}:{}", self.0, self.1, self.2)
+    }
+}
+
+fn source_matches(m: &Move) -> bool {
+    std::fs::symlink_metadata(&m.from).ok().as_ref().map(SourceVersion::from) == m.source && m.source.is_some()
+}
+
+/// Flushes intent records before changing paths. A completed same-volume
+/// move remains identifiable if the process stops before its commit record.
 pub fn execute(moves: &[Move], journal: &Path) -> Report {
+    execute_with(moves, journal, move_no_replace)
+}
+
+fn execute_with(moves: &[Move], journal: &Path, move_file: impl Fn(&Path, &Path) -> Result<(), String>) -> Report {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
     let mut report = Report::default();
+    let mut work = Vec::new();
     for m in moves {
-        if !m.from.exists() {
-            report.skipped.push((m.from.clone(), "源文件已不存在".into()));
+        if !source_matches(m) || m.to.exists() {
+            report.skipped.push((m.from.clone(), "Source changed or target already exists".into()));
+            continue;
+        }
+        match FileId::read(&m.from) {
+            Ok(id) => work.push((m, id)),
+            Err(e) => report.skipped.push((m.from.clone(), e.message())),
+        }
+    }
+    if work.is_empty() {
+        return report;
+    }
+
+    let open = || -> std::io::Result<std::fs::File> {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(journal)?;
+        // The leading delimiter separates any torn commit row from a later batch.
+        let mut rows = format!("\n#batch {} {}\n", now_unix(), work.len());
+        for (m, id) in &work {
+            let _ = writeln!(rows, "#intent {}\t{}\t{id}", m.from.display(), m.to.display());
+        }
+        f.write_all(rows.as_bytes())?;
+        f.sync_data()?;
+        Ok(f)
+    };
+    let mut log = match open() {
+        Ok(f) => f,
+        Err(e) => {
+            crate::log!("filing journal {}: {e}", journal.display());
+            report.skipped.extend(work.iter().map(|(m, _)| (m.from.clone(), e.to_string())));
+            return report;
+        }
+    };
+    let mut prepared = HashSet::new();
+    for (index, (m, id)) in work.iter().enumerate() {
+        if !source_matches(m) || FileId::read(&m.from).ok() != Some(*id) {
+            report.skipped.push((m.from.clone(), "Source disappeared or changed since planning".into()));
             continue;
         }
         if m.to.exists() {
@@ -197,65 +359,177 @@ pub fn execute(moves: &[Move], journal: &Path) -> Report {
             continue;
         }
         if let Some(parent) = m.to.parent()
+            && !prepared.contains(parent)
             && let Err(e) = std::fs::create_dir_all(parent)
         {
             report.skipped.push((m.from.clone(), e.to_string()));
             continue;
         }
-        match move_no_replace(&m.from, &m.to) {
-            Ok(()) => report.moved.push(m.clone()),
+        if let Some(parent) = m.to.parent() {
+            prepared.insert(parent);
+        }
+        match move_file(&m.from, &m.to) {
+            Ok(()) => {
+                // MoveFileEx can succeed after copying across volumes even if it could not remove the source.
+                if FileId::read(&m.from).ok() == Some(*id) {
+                    report.skipped.push((m.from.clone(), format!("Source remains; copy at {}", m.to.display())));
+                    continue;
+                }
+                let recorded = FileId::read(&m.to).map_err(|e| e.message()).and_then(|new_id| {
+                    // A same-volume rename preserves the file ID. A different one points to a replacement.
+                    if new_id.0 == id.0 && new_id != *id {
+                        return Err("Destination identity changed after moving".into());
+                    }
+                    let committed = log.write_all(format!("#commit {index} {new_id}\n").as_bytes());
+                    if new_id.0 == id.0 { committed } else { committed.and_then(|()| log.sync_data()) }
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(err) = recorded {
+                    // Never move a replacement back in the name of rollback.
+                    let reason = if FileId::read(&m.to).ok() == Some(*id) {
+                        match move_no_replace(&m.to, &m.from) {
+                            Ok(()) => err,
+                            Err(rollback) => format!("{err}; rollback from {} failed: {rollback}", m.to.display()),
+                        }
+                    } else {
+                        format!("{err}; inspect intent for {}", m.to.display())
+                    };
+                    crate::log!("filing journal {}: {reason}", journal.display());
+                    report.skipped.push((m.from.clone(), reason));
+                    report.skipped.extend(
+                        work[index + 1..].iter().map(|(m, _)| (m.from.clone(), "Journal commit failed".into())),
+                    );
+                    return report;
+                }
+                report.moved.push((*m).clone());
+            }
             Err(e) => report.skipped.push((m.from.clone(), e)),
         }
     }
-    if !report.moved.is_empty() {
-        append_batch(journal, &report.moved);
+    if let Err(e) = log.write_all(b"#end\n").and_then(|()| log.sync_data()) {
+        crate::log!("filing journal {}: {e}", journal.display());
+        report.skipped.push((journal.to_owned(), e.to_string()));
     }
     report
 }
 
-// ---- undo journal: "#batch <unix> <n>" followed by "<from>\t<to>" lines ----
+#[derive(Clone, Copy)]
+enum Proof {
+    Legacy,
+    Intent(FileId),
+    Confirmed(FileId),
+}
 
-fn append_batch(journal: &Path, moved: &[Move]) {
-    use std::io::Write;
-    let mut text = format!("#batch {} {}\n", now_unix(), moved.len());
-    for m in moved {
-        text.push_str(&format!("{}\t{}\n", m.from.display(), m.to.display()));
+struct JournalMove {
+    from: PathBuf,
+    to: PathBuf,
+    proof: Proof,
+}
+
+struct Batch {
+    at: u64,
+    closed: bool,
+    moves: Vec<JournalMove>,
+}
+
+impl Batch {
+    fn undoable(&self) -> usize {
+        self.moves.iter().filter(|m| !matches!(m.proof, Proof::Intent(_))).count()
     }
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(journal);
-    if let Ok(mut f) = file {
-        let _ = f.write_all(text.as_bytes());
+}
+
+fn parse_move(line: &str, id_required: bool) -> Option<JournalMove> {
+    let (from, rest) = line.split_once('\t')?;
+    let (to, proof) = if id_required {
+        let (to, id) = rest.split_once('\t')?;
+        (to, Proof::Intent(FileId::parse(id)?))
+    } else {
+        (rest, Proof::Legacy)
+    };
+    if from.is_empty() || to.is_empty() || to.contains('\t') {
+        return None;
     }
+    Some(JournalMove { from: PathBuf::from(from), to: PathBuf::from(to), proof })
 }
 
 /// Batches in the journal, oldest first: (unix time, moves).
-pub fn read_journal(journal: &Path) -> Vec<(u64, Vec<(PathBuf, PathBuf)>)> {
+fn read_journal(journal: &Path) -> Vec<Batch> {
     let Ok(text) = std::fs::read_to_string(journal) else { return Vec::new() };
-    let mut out: Vec<(u64, Vec<(PathBuf, PathBuf)>)> = Vec::new();
-    for line in text.lines() {
+    let mut out: Vec<Batch> = Vec::new();
+    // An append interrupted before the newline has no effect.
+    for line in text.split_inclusive('\n').filter_map(|line| line.strip_suffix('\n')) {
+        let line = line.trim_end_matches('\r');
         if let Some(rest) = line.strip_prefix("#batch ") {
             let ts = rest.split_whitespace().next().and_then(|t| t.parse().ok()).unwrap_or(0);
-            out.push((ts, Vec::new()));
-        } else if let (Some((from, to)), Some(last)) = (line.split_once('\t'), out.last_mut()) {
-            last.1.push((PathBuf::from(from), PathBuf::from(to)));
+            out.push(Batch { at: ts, closed: false, moves: Vec::new() });
+        } else if let Some(last) = out.last_mut() {
+            if let Some(rest) = line.strip_prefix("#intent ") {
+                if let Some(m) = parse_move(rest, true) {
+                    last.moves.push(m);
+                }
+            } else if let Some(rest) = line.strip_prefix("#moved ") {
+                if let Some(mut m) = parse_move(rest, true)
+                    && let Proof::Intent(id) = m.proof
+                {
+                    m.proof = Proof::Confirmed(id);
+                    last.moves.push(m);
+                }
+            } else if let Some((index, id)) = line.strip_prefix("#commit ").and_then(|rest| rest.split_once(' ')) {
+                if let (Ok(index), Some(id)) = (index.parse::<usize>(), FileId::parse(id))
+                    && let Some(m) = last.moves.get_mut(index)
+                    && matches!(m.proof, Proof::Intent(_))
+                {
+                    m.proof = Proof::Confirmed(id);
+                }
+            } else if line == "#end" {
+                last.closed = true;
+            } else if let Some(m) = parse_move(line, false) {
+                last.moves.push(m);
+            }
         }
     }
-    out.retain(|(_, m)| !m.is_empty());
+    for batch in &mut out {
+        batch.moves.retain_mut(|m| {
+            let Proof::Intent(id) = m.proof else { return true };
+            if batch.closed || m.from.exists() {
+                return false;
+            }
+            if FileId::read(&m.to).ok() == Some(id) {
+                m.proof = Proof::Confirmed(id);
+                true
+            } else {
+                // A cross-volume intent can need manual recovery. Preserve the
+                // paths, but never offer it as an automatically undoable move.
+                m.to.exists()
+            }
+        });
+    }
+    out.retain(|batch| !batch.moves.is_empty());
     out
 }
 
-fn write_journal(journal: &Path, batches: &[(u64, Vec<(PathBuf, PathBuf)>)]) {
-    if batches.is_empty() {
-        let _ = std::fs::remove_file(journal);
-        return;
-    }
+fn write_journal(journal: &Path, batches: &[Batch], tmp: &Path, mut f: std::fs::File) -> std::io::Result<()> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
     let mut text = String::new();
-    for (ts, moves) in batches {
-        text.push_str(&format!("#batch {ts} {}\n", moves.len()));
-        for (f, t) in moves {
-            text.push_str(&format!("{}\t{}\n", f.display(), t.display()));
+    for batch in batches {
+        let _ = writeln!(text, "#batch {} {}", batch.at, batch.moves.len());
+        for m in &batch.moves {
+            let (from, to) = (m.from.display(), m.to.display());
+            let _ = match m.proof {
+                Proof::Legacy => writeln!(text, "{from}\t{to}"),
+                Proof::Intent(id) => writeln!(text, "#intent {from}\t{to}\t{id}"),
+                Proof::Confirmed(id) => writeln!(text, "#moved {from}\t{to}\t{id}"),
+            };
         }
     }
-    let _ = std::fs::write(journal, text);
+    let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_data());
+    drop(f);
+    let result = written.and_then(|()| std::fs::rename(tmp, journal));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Moves the most recent batch back. Files whose original name is taken again
@@ -263,44 +537,91 @@ fn write_journal(journal: &Path, batches: &[(u64, Vec<(PathBuf, PathBuf)>)]) {
 pub fn undo_last(journal: &Path) -> Report {
     let mut batches = read_journal(journal);
     let mut report = Report::default();
-    let Some((_, moves)) = batches.pop() else { return report };
+    let Some(index) = batches.iter().rposition(|b| b.undoable() != 0) else { return report };
+    let tmp = journal.with_extension(format!("log.{}.tmp", std::process::id()));
+    let staged = std::fs::OpenOptions::new()
+        .write(true)
+        .open(journal)
+        .and_then(|_| std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp));
+    let staged = match staged {
+        Ok(f) => f,
+        Err(e) => {
+            crate::log!("undo journal {}: {e}", journal.display());
+            report.skipped.extend(batches[index].moves.iter().map(|m| (m.to.clone(), e.to_string())));
+            return report;
+        }
+    };
     let mut remaining = Vec::new();
-    for (from, to) in moves.into_iter().rev() {
-        if !to.exists() {
-            report.skipped.push((to, "归档后的文件已不存在".into()));
+    for m in std::mem::take(&mut batches[index].moves).into_iter().rev() {
+        let JournalMove { from, to, proof } = &m;
+        if matches!(proof, Proof::Intent(_)) {
+            remaining.push(m);
+            continue;
+        }
+        if !to.exists() || matches!(proof, Proof::Confirmed(id) if FileId::read(to).ok() != Some(*id)) {
+            report.skipped.push((to.clone(), "Archived file no longer matches the journal".into()));
             continue;
         }
         let dir = from.parent().map(Path::to_path_buf).unwrap_or_default();
         let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let Some(back) = unique_dest(&dir, &name, |p| p.exists()) else {
             report.skipped.push((to.clone(), "无法找到可用的原名".into()));
-            remaining.push((from, to));
+            remaining.push(m);
             continue;
         };
         let _ = std::fs::create_dir_all(&dir);
-        match move_no_replace(&to, &back) {
-            Ok(()) => report.moved.push(Move { rule: String::new(), from: to, to: back }),
+        match move_no_replace(to, &back) {
+            Ok(()) if !to.exists() => {
+                report.moved.push(Move { rule: String::new(), from: to.clone(), to: back, source: None })
+            }
+            Ok(()) => {
+                report.skipped.push((to.clone(), format!("Archive remains; copy at {}", back.display())));
+                remaining.push(m);
+            }
             Err(e) => {
                 report.skipped.push((to.clone(), e));
-                remaining.push((from, to));
+                remaining.push(m);
             }
         }
     }
-    if !remaining.is_empty() {
-        remaining.reverse();
-        batches.push((now_unix(), remaining));
+    remaining.reverse();
+    batches[index].moves = remaining;
+    batches.retain(|b| !b.moves.is_empty());
+    if let Err(e) = write_journal(journal, &batches, &tmp, staged) {
+        crate::log!("undo journal {}: {e}", journal.display());
+        report.skipped.push((journal.to_owned(), e.to_string()));
     }
-    write_journal(journal, &batches);
     report
 }
 
 pub fn last_batch_len(journal: &Path) -> usize {
-    read_journal(journal).last().map(|(_, m)| m.len()).unwrap_or(0)
+    read_journal(journal).iter().rev().map(Batch::undoable).find(|&len| len != 0).unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder(case: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("deskcrate-sort-{case}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn fixture_moves(base: &Path) -> Vec<Move> {
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::write(src.join("a.png"), b"original").unwrap();
+        let mut c = cfg(vec![Rule { target: dst.to_string_lossy().into(), ..rule("img", &["png"], &[], 0) }]);
+        c.watch = vec![src.to_string_lossy().into()];
+        c.settle_seconds = 0;
+        let moves = plan(&c, |s| s.to_owned());
+        assert_eq!(moves.len(), 1);
+        moves
+    }
 
     fn cfg(rules: Vec<Rule>) -> SortCfg {
         SortCfg { rules, ..SortCfg::default() }
@@ -357,7 +678,7 @@ mod tests {
 
     #[test]
     fn execute_and_undo_roundtrip() {
-        let base = std::env::temp_dir().join(format!("deskcrate-sort-test-{}", std::process::id()));
+        let base = folder("roundtrip");
         let src = base.join("src");
         let dst = base.join("dst");
         std::fs::create_dir_all(&src).unwrap();
@@ -380,6 +701,78 @@ mod tests {
         assert_eq!(u.moved.len(), 1);
         assert_eq!(std::fs::read(src.join("a.png")).unwrap(), b"new");
         assert_eq!(last_batch_len(&journal), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unusable_journal_leaves_source_and_destination_unchanged() {
+        let base = folder("journal-unusable");
+        let moves = fixture_moves(&base);
+        let report = execute(&moves, &base); // Directories cannot be opened as an append log.
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.moved.is_empty());
+        assert_eq!(std::fs::read(&moves[0].from).unwrap(), b"original");
+        assert!(!moves[0].to.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn successful_copy_with_retained_source_is_not_a_filing_move() {
+        let base = folder("copy-only");
+        let moves = fixture_moves(&base);
+        let m = &moves[0];
+        let log = base.join("undo.log");
+        let report =
+            execute_with(&moves, &log, |from, to| std::fs::copy(from, to).map(|_| ()).map_err(|e| e.to_string()));
+        assert!(report.moved.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(last_batch_len(&log), 0);
+        assert_eq!(std::fs::read(&m.from).unwrap(), b"original");
+        assert_eq!(std::fs::read(&m.to).unwrap(), b"original");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replay_recovers_interrupted_same_volume_move() {
+        let base = folder("interrupted");
+        let moves = fixture_moves(&base);
+        let m = &moves[0];
+        let log = base.join("undo.log");
+        let id = FileId::read(&m.from).unwrap();
+        std::fs::write(
+            &log,
+            format!("#batch 1 1\n#intent {}\t{}\t{id}\n#commit 0 12:34", m.from.display(), m.to.display()),
+        )
+        .unwrap();
+        assert_eq!(last_batch_len(&log), 0, "intent alone cannot move a file");
+        std::fs::rename(&m.from, &m.to).unwrap();
+        assert_eq!(last_batch_len(&log), 1);
+        assert_eq!(undo_last(&log).moved.len(), 1);
+        assert_eq!(std::fs::read(&m.from).unwrap(), b"original");
+        assert_eq!(last_batch_len(&log), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn undo_does_not_move_a_replacement_or_require_new_format() {
+        let base = folder("replacement");
+        let moves = fixture_moves(&base);
+        let m = &moves[0];
+        let log = base.join("undo.log");
+        assert_eq!(execute(&moves, &log).moved.len(), 1);
+        let original = base.join("retained.png");
+        std::fs::rename(&m.to, &original).unwrap();
+        std::fs::write(&m.to, b"replacement").unwrap();
+        let undo = undo_last(&log);
+        assert!(undo.moved.is_empty());
+        assert_eq!(undo.skipped.len(), 1);
+        assert_eq!(std::fs::read(&m.to).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(&original).unwrap(), b"original");
+        assert!(!m.from.exists());
+
+        std::fs::write(&log, format!("#batch 1 1\n{}\t{}\n", m.from.display(), original.display())).unwrap();
+        assert_eq!(undo_last(&log).moved.len(), 1);
+        assert_eq!(std::fs::read(&m.from).unwrap(), b"original");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

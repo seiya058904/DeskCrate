@@ -3,6 +3,7 @@
 pub mod desktop;
 pub mod edge;
 pub mod everything;
+pub mod frame;
 pub mod hotkey;
 pub mod material;
 pub mod monitors;

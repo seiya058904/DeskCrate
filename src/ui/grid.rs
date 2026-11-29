@@ -2,12 +2,14 @@
 //! foldable into a smart capsule.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_HIT_TEST_METRICS, IDWriteTextLayout};
 use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT, ScreenToClient, UpdateWindow};
 use windows::Win32::System::Ole::{IDropTarget, RegisterDragDrop, RevokeDragDrop};
+use windows::Win32::System::SystemServices::MK_CONTROL;
 use windows::Win32::UI::Input::Ime::{
     CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
 };
@@ -64,6 +66,7 @@ const TIMER_REBED: usize = 10;
 /// Tooltip show (one double-click interval, like `TTDT_INITIAL`) and auto-pop.
 const TIMER_TIP: usize = 11;
 const TIMER_TIP_HIDE: usize = 12;
+const TIMER_TOAST_FADE: usize = 13;
 const BAR_HIDE_MS: u32 = 3000;
 const AUTOSCROLL_ZONE: f32 = 28.0;
 
@@ -117,6 +120,9 @@ const PRESS_OUT_MS: f32 = 260.0;
 const PRESS_SCALE: f32 = 0.05;
 /// Toast lifetime (fade in 120 ms, hold, fade out 220 ms).
 const TOAST_MS: f64 = 1800.0;
+const TOAST_FADE_IN_MS: f64 = 120.0;
+const TOAST_RISE_MS: f64 = 160.0;
+const TOAST_FADE_OUT_MS: f64 = 220.0;
 /// Wheel scroll glide.
 const SCROLL_MS: f32 = 180.0;
 
@@ -165,6 +171,95 @@ struct Edit {
     surrogate: Option<u16>,
 }
 
+struct ExpandedLabel {
+    index: usize,
+    layout: IDWriteTextLayout,
+    full_height: f32,
+    max_height: f32,
+}
+
+#[derive(Default)]
+struct Selection {
+    flags: Vec<bool>,
+    sole_cache: Cell<Option<Option<usize>>>,
+}
+
+impl Selection {
+    fn new(flags: Vec<bool>) -> Self {
+        Self { flags, sole_cache: Cell::new(None) }
+    }
+
+    fn only(&mut self, index: Option<usize>) {
+        self.flags.fill(false);
+        if let Some(flag) = index.and_then(|i| self.flags.get_mut(i)) {
+            *flag = true;
+            self.sole_cache.set(Some(index));
+        } else {
+            self.sole_cache.set(Some(None));
+        }
+    }
+
+    fn sole(&self) -> Option<usize> {
+        if let Some(sole) = self.sole_cache.get() {
+            return sole;
+        }
+        let mut selected = self.flags.iter().enumerate().filter(|(_, on)| **on);
+        let sole = match (selected.next(), selected.next()) {
+            (Some((i, _)), None) => Some(i),
+            _ => None,
+        };
+        self.sole_cache.set(Some(sole));
+        sole
+    }
+}
+
+impl std::ops::Deref for Selection {
+    type Target = Vec<bool>;
+    fn deref(&self) -> &Self::Target {
+        &self.flags
+    }
+}
+
+impl std::ops::DerefMut for Selection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.sole_cache.set(None);
+        &mut self.flags
+    }
+}
+
+/// Keeps one snapshot of names and metadata. A filter only changes indices.
+#[derive(Default)]
+struct ItemView {
+    all: Vec<Item>,
+    filtered: Option<Vec<usize>>,
+}
+
+impl ItemView {
+    fn len(&self) -> usize {
+        self.filtered.as_ref().map_or(self.all.len(), Vec::len)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, i: usize) -> Option<&Item> {
+        if let Some(indices) = &self.filtered { self.all.get(*indices.get(i)?) } else { self.all.get(i) }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Item> + '_ {
+        (0..self.len()).map(|i| &self[i])
+    }
+}
+
+impl std::ops::Index<usize> for ItemView {
+    type Output = Item;
+
+    fn index(&self, i: usize) -> &Item {
+        self.get(i).expect("item index is in the visible view")
+    }
+}
+
 impl GridState {
     fn last_pt_dip(&self) -> (f32, f32) {
         let s = win::scale(self.dpi);
@@ -175,9 +270,14 @@ impl GridState {
 pub struct GridState {
     pub cfg: GridCfg,
     pub dir: String,
-    /// Everything in the folder; `items` is the (filtered) view.
-    all_items: Vec<Item>,
-    pub items: Vec<Item>,
+    latest_item: Option<usize>,
+    items: ItemView,
+    snapshot_dir: String,
+    snapshot_loaded: bool,
+    reload_revision: u64,
+    reload_pending: bool,
+    reload_dirty: bool,
+    reload_options: (bool, bool),
     filter: Option<TextInput>,
     filter_surrogate: Option<u16>,
     hits: Vec<win::everything::Hit>,
@@ -185,8 +285,9 @@ pub struct GridState {
     hit_sel: Option<usize>,
     hit_hover: Option<usize>,
     query_id: u32,
-    labels: Vec<Option<IDWriteTextLayout>>,
-    selected: Vec<bool>,
+    labels: HashMap<usize, IDWriteTextLayout>,
+    expanded_label: Option<ExpandedLabel>,
+    selected: Selection,
     anchor: Option<usize>,
     hover: Option<usize>,
     hover_button: Option<Button>,
@@ -230,6 +331,7 @@ pub struct GridState {
     glow: [Tween; 4],
     /// Transient in-grid feedback (upstream `WidgetFeedbackPresenter`): text, shown at.
     toast: Option<(String, f64)>,
+    ime_position: Option<POINT>,
     /// Set by a paint that left animations running; consumed by `frame`.
     wants_frame: bool,
 }
@@ -241,8 +343,12 @@ pub struct Grid {
     pub hwnd: Cell<HWND>,
     pub st: RefCell<GridState>,
     weak: RefCell<Weak<Grid>>,
+    ime_position: Cell<Option<POINT>>,
+    autoscroll_armed: Cell<bool>,
+    wheel_remainder: Cell<i32>,
     /// Per-grid tile metrics when the icon size is overridden (Ctrl+wheel).
     m_override: Cell<Option<TileMetrics>>,
+    material: Cell<win::material::Applied>,
 }
 
 fn key_down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
@@ -264,9 +370,15 @@ impl Grid {
             hwnd: Cell::new(HWND::default()),
             st: RefCell::new(GridState {
                 cfg,
+                snapshot_dir: dir.clone(),
+                snapshot_loaded: false,
                 dir,
-                all_items: Vec::new(),
-                items: Vec::new(),
+                latest_item: None,
+                items: ItemView::default(),
+                reload_revision: 0,
+                reload_pending: false,
+                reload_dirty: false,
+                reload_options: (false, false),
                 filter: None,
                 filter_surrogate: None,
                 hits: Vec::new(),
@@ -274,8 +386,9 @@ impl Grid {
                 hit_sel: None,
                 hit_hover: None,
                 query_id: 0,
-                labels: Vec::new(),
-                selected: Vec::new(),
+                labels: HashMap::new(),
+                expanded_label: None,
+                selected: Selection::default(),
                 anchor: None,
                 hover: None,
                 hover_button: None,
@@ -311,10 +424,15 @@ impl Grid {
                 tip_for: None,
                 glow: [Tween::at(0.0); 4],
                 toast: None,
+                ime_position: None,
                 wants_frame: false,
             }),
             weak: RefCell::new(Weak::new()),
+            ime_position: Cell::new(None),
+            autoscroll_armed: Cell::new(false),
+            wheel_remainder: Cell::new(0),
             m_override: Cell::new(None),
+            material: Cell::new(win::material::Applied::SystemBackdrop),
         });
         g.sync_metrics();
         *g.weak.borrow_mut() = Rc::downgrade(&g);
@@ -341,16 +459,21 @@ impl Grid {
 
     /// Shows a short feedback pill at the bottom of the grid.
     fn toast(&self, text: String) {
-        self.st.borrow_mut().toast = Some((text, motion::now_ms()));
-        self.st.borrow_mut().wants_frame = true;
-        render::invalidate(self.hwnd());
+        {
+            let mut st = self.st.borrow_mut();
+            st.toast = Some((text, motion::now_ms()));
+            st.wants_frame = true;
+        }
+        let hwnd = self.hwnd();
+        unsafe { SetTimer(Some(hwnd), TIMER_TOAST_FADE, (TOAST_MS - TOAST_FADE_OUT_MS) as u32, None) };
+        render::invalidate(hwnd);
     }
 
     /// Creates the native window for the *expanded* rect (screen px), folds it if
     /// needed, and attaches it to the desktop layer.
     pub fn create_window(self: &Rc<Self>, expanded: RECT) -> bool {
         let drawer = self.kind == Kind::Drawer;
-        let raw = Rc::into_raw(self.clone());
+        let raw = Rc::as_ptr(self);
         let ex = if drawer { WS_EX_TOOLWINDOW | WS_EX_TOPMOST } else { WS_EX_TOOLWINDOW };
         let hwnd = unsafe {
             CreateWindowExW(
@@ -369,12 +492,11 @@ impl Grid {
             )
         };
         let Ok(hwnd) = hwnd else {
-            unsafe { drop(Rc::from_raw(raw)) };
             crate::log!("grid {}: CreateWindowEx failed", self.id);
             return false;
         };
         self.st.borrow_mut().dpi = win::dpi_of(hwnd);
-        app().apply_material(hwnd);
+        self.refresh_material();
         let host: Weak<dyn DropHost> = self.weak.borrow().clone();
         let target: IDropTarget = GridDropTarget::create(hwnd, host);
         unsafe {
@@ -403,6 +525,13 @@ impl Grid {
         }
     }
 
+    pub fn refresh_material(&self) {
+        let hwnd = self.hwnd();
+        if !hwnd.is_invalid() {
+            self.material.set(app().apply_material(hwnd));
+        }
+    }
+
     pub fn title(&self) -> String {
         let st = self.st.borrow();
         Self::title_of(&st)
@@ -418,30 +547,104 @@ impl Grid {
         st.dir.rsplit('\\').find(|s| !s.is_empty()).unwrap_or(&st.dir).to_owned()
     }
 
-    /// Re-reads the folder, keeping selection by name.
+    /// Requests a new snapshot, keeping the current view during a refresh of
+    /// the same folder. A changed path must drop old items before users can act.
     pub fn reload(&self) {
-        let (dir, show_hidden) = {
-            let st = self.st.borrow();
-            (st.dir.clone(), app().cfg().appearance.show_hidden)
-        };
-        let result = shell::items::list(&dir, show_hidden, app().hide_ext.get());
-        {
+        let hwnd = self.hwnd();
+        let options = (app().cfg().appearance.show_hidden, app().hide_ext.get());
+        let (dir_changed, cancel_drag) = {
             let mut st = self.st.borrow_mut();
+            let dir_changed = st.snapshot_dir != st.dir;
+            if !dir_changed && st.reload_pending && options == st.reload_options {
+                st.reload_dirty = true;
+                return;
+            }
+            let mut cancel_drag = false;
+            if dir_changed {
+                st.snapshot_dir = st.dir.clone();
+                st.snapshot_loaded = false;
+                st.items = ItemView::default();
+                st.latest_item = None;
+                st.error = None;
+                st.pending_select = None;
+                st.scroll = 0.0;
+                st.scroll_tw = None;
+                st.drop_hl = None;
+                cancel_drag = Self::cancel_indexed_drag(&mut st);
+                Self::refilter(&mut st);
+            }
+            st.reload_options = options;
+            st.reload_dirty = false;
+            st.reload_pending = !st.dir.is_empty();
+            st.reload_revision = if !st.reload_pending {
+                app().folders.cancel(self.token);
+                0
+            } else {
+                app().folders.request(self.token, st.dir.clone(), options.0, options.1)
+            };
+            (dir_changed, cancel_drag)
+        };
+        if cancel_drag {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        if dir_changed {
+            self.on_filter_changed();
+            render::invalidate(hwnd);
+        }
+    }
+
+    pub fn apply_reload(&self, revision: u64, result: Result<shell::items::FolderSnapshot, u32>) {
+        let dirty = {
+            let mut st = self.st.borrow_mut();
+            if revision != st.reload_revision || st.snapshot_dir != st.dir {
+                return;
+            }
+            st.reload_pending = false;
+            std::mem::take(&mut st.reload_dirty)
+        };
+        self.install_reload(result, dirty);
+        if dirty {
+            self.reload();
+        }
+    }
+
+    fn install_reload(&self, result: Result<shell::items::FolderSnapshot, u32>, dirty: bool) {
+        let cancel_drag = {
+            let mut st = self.st.borrow_mut();
+            if st.snapshot_loaded
+                && st.error.is_none()
+                && st.pending_select.is_none()
+                && result.as_ref().is_ok_and(|snapshot| st.items.all == snapshot.items)
+            {
+                return;
+            }
+            st.snapshot_loaded = true;
             let mut keep: std::collections::HashSet<String> =
-                st.items.iter().zip(&st.selected).filter(|(_, s)| **s).map(|(i, _)| i.name.clone()).collect();
-            if let Some(name) = st.pending_select.take() {
+                st.items.iter().zip(st.selected.iter()).filter(|(_, s)| **s).map(|(i, _)| i.name.clone()).collect();
+            let has_pending = st.pending_select.as_ref().is_some_and(|name| {
+                result.as_ref().is_ok_and(|snapshot| snapshot.items.iter().any(|item| &item.name == name))
+            });
+            if (has_pending || !dirty)
+                && let Some(name) = st.pending_select.take()
+            {
                 keep.clear();
                 keep.insert(name);
             }
             match result {
-                Ok(items) => {
-                    st.all_items = items;
+                Ok(snapshot) => {
+                    st.latest_item = snapshot.latest;
+                    st.items.all = snapshot.items;
                     st.error = None;
                     Self::refilter(&mut st);
-                    st.selected = st.items.iter().map(|i| keep.contains(&i.name)).collect();
+                    if !keep.is_empty() {
+                        st.selected = Selection::new(st.items.iter().map(|i| keep.contains(&i.name)).collect());
+                    }
                 }
                 Err(code) => {
-                    st.all_items.clear();
+                    st.items = ItemView::default();
+                    st.latest_item = None;
                     Self::refilter(&mut st);
                     st.error = Some(if code == 2 || code == 3 {
                         crate::i18n::tr("grid.not_found")
@@ -450,17 +653,30 @@ impl Grid {
                     });
                 }
             }
-            st.hover = None;
-            st.anchor = None;
-            // A refresh under an open rename box would move items around it.
-            st.edit = None;
+            st.drop_hl = None;
+            Self::cancel_indexed_drag(&mut st)
+        };
+        if cancel_drag {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
         }
         self.clamp_scroll();
         render::invalidate(self.hwnd());
     }
 
+    fn cancel_indexed_drag(st: &mut GridState) -> bool {
+        if matches!(st.drag, Drag::Pending { index: Some(_), .. } | Drag::PendingHit { .. } | Drag::Marquee { .. }) {
+            st.drag = Drag::None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Drops cached text layouts (metrics / theme changed).
     pub fn reset_visuals(&self) {
+        self.sync_metrics();
         self.drop_text_cache();
         self.clamp_scroll();
         render::invalidate(self.hwnd());
@@ -469,12 +685,16 @@ impl Grid {
     /// Drops cached text layouts so the text stack can be released when idle.
     pub fn drop_text_cache(&self) {
         if let Ok(mut st) = self.st.try_borrow_mut() {
-            let n = st.items.len();
-            st.labels = vec![None; n];
+            Self::clear_labels(&mut st);
             if let Some(e) = st.edit.as_mut() {
                 e.layout = None;
             }
         }
+    }
+
+    fn clear_labels(st: &mut GridState) {
+        st.labels.clear();
+        st.expanded_label = None;
     }
 
     // ---- folding (capsule) -----------------------------------------------------
@@ -502,7 +722,7 @@ impl Grid {
 
     /// Capsules docked in the lower half of a screen fold down and expand upward.
     fn decide_anchor(expanded: &RECT) -> bool {
-        let mons = monitors::enumerate();
+        let mons = app().monitors();
         let Some(m) = monitors::for_rect(&mons, expanded) else { return false };
         (expanded.top + expanded.bottom) / 2 > (m.work.top + m.work.bottom) / 2
     }
@@ -598,11 +818,10 @@ impl Grid {
             }
             to
         };
-        if matches!(self.st.borrow().fold, Fold::Animating { .. }) {
-            self.step_fold(now);
-        } else {
+        if !matches!(self.st.borrow().fold, Fold::Animating { .. }) {
             self.apply_height(to.round() as i32);
         }
+        render::invalidate(hwnd);
         let (id, mode) = {
             let st = self.st.borrow();
             (self.id.clone(), st.cfg.collapse)
@@ -627,11 +846,11 @@ impl Grid {
         }
     }
 
-    /// Advances the fold spring; `true` while it still runs.
-    fn step_fold(&self, now: f64) -> bool {
-        let (h, done) = {
+    /// Advances the fold spring; returns (still running, needs repaint).
+    fn step_fold(&self, now: f64) -> (bool, bool) {
+        let (h, old_h, done) = {
             let mut st = self.st.borrow_mut();
-            let Fold::Animating { mut spring, collapsing } = st.fold else { return false };
+            let Fold::Animating { mut spring, collapsing } = st.fold else { return (false, false) };
             let done = spring.step(now);
             st.fold = if done {
                 if collapsing { Fold::Collapsed } else { Fold::Expanded }
@@ -640,17 +859,13 @@ impl Grid {
             };
             // Overshoot of an expanding spring never grows the window past its size.
             let max = Self::expanded_px(&st) as f32;
-            (spring.x.clamp(Self::capsule_px(&st) as f32, max).round() as i32, done)
+            let cap = Self::capsule_px(&st) as f32;
+            (spring.x.clamp(cap, max.max(cap)).round() as i32, st.size.1, done)
         };
-        if h != self.st.borrow().size.1 {
+        if h != old_h {
             self.apply_height(h);
         }
-        // Paint synchronously so the new size and its content reach DWM in the same frame.
-        render::invalidate(self.hwnd());
-        unsafe {
-            let _ = UpdateWindow(self.hwnd());
-        }
-        !done
+        (!done, done || h != old_h)
     }
 
     /// Body transition while folding, as a function of the *current height*
@@ -675,44 +890,60 @@ impl Grid {
         if hwnd.is_invalid() {
             return false;
         }
-        let mut any = self.step_fold(now);
+        let (mut any, fold_paint) = self.step_fold(now);
         any |= self.step_slide(now);
-        let repaint = {
+        let (repaint, dirty) = {
             let mut st = self.st.borrow_mut();
-            let mut r = std::mem::take(&mut st.wants_frame);
+            let full = fold_paint | std::mem::take(&mut st.wants_frame);
+            let mut scrolled = false;
             if let Some(tw) = st.scroll_tw {
+                let previous = st.scroll;
                 st.scroll = tw.value(now);
+                scrolled = st.scroll != previous;
                 if !tw.active(now) {
                     st.scroll_tw = None;
                 }
-                r = true;
+                any |= st.scroll_tw.is_some();
             }
-            r
+            let mut toast_changed = false;
+            if let Some((_, start)) = st.toast {
+                let age = now - start;
+                if age >= TOAST_MS {
+                    st.toast = None;
+                    toast_changed = true;
+                } else {
+                    let moving = age < TOAST_RISE_MS || age >= TOAST_MS - TOAST_FADE_OUT_MS;
+                    toast_changed = moving;
+                    any |= moving;
+                }
+            }
+            any |= st.bar.active(now);
+            let dirty = (!full && (scrolled || toast_changed)).then(|| RECT {
+                left: 0,
+                top: if scrolled {
+                    (Self::content_area(&st).t * Self::scale(&st)).floor() as i32
+                } else {
+                    (st.size.1 - (44.0 * Self::scale(&st)).ceil() as i32).max(0)
+                },
+                right: st.size.0,
+                bottom: st.size.1,
+            });
+            (full || scrolled || toast_changed, dirty)
         };
         if repaint {
-            render::invalidate(hwnd);
+            if let Some(band) = dirty {
+                render::invalidate_area(hwnd, &band);
+            } else {
+                render::invalidate(hwnd);
+            }
             unsafe {
                 let _ = UpdateWindow(hwnd);
             }
             // The paint re-arms `wants_frame` if hover fades are still running.
             any |= self.st.borrow().wants_frame || self.st.borrow().scroll_tw.is_some();
         }
-        {
-            let mut st = self.st.borrow_mut();
-            let mut more = st.bar.active(now);
-            if let Some((_, t)) = st.toast {
-                if now - t > TOAST_MS {
-                    st.toast = None;
-                    more = true;
-                } else {
-                    more = true;
-                }
-            }
-            if more {
-                st.wants_frame = true;
-                any = true;
-            }
-        }
+        let mut st = self.st.borrow_mut();
+        st.wants_frame |= st.bar.active(now);
         any
     }
 
@@ -842,24 +1073,23 @@ impl Grid {
 
     // ---- instant filter + Everything ---------------------------------------------------
 
-    /// Recomputes the visible items from `all_items` and the filter text.
+    /// Recomputes visible indices against the current folder snapshot.
     fn refilter(st: &mut GridState) {
         let f = st.filter.as_ref().map(|t| t.text().to_lowercase()).unwrap_or_default();
-        st.items = if f.is_empty() {
-            st.all_items.clone()
-        } else {
-            st.all_items
-                .iter()
-                .filter(|i| i.display.to_lowercase().contains(&f) || i.name.to_lowercase().contains(&f))
-                .cloned()
-                .collect()
-        };
+        st.items.filtered = (!f.is_empty()).then(|| {
+            st.items.all.iter().enumerate().filter_map(|(i, item)| item.matches_filter(&f).then_some(i)).collect()
+        });
         let n = st.items.len();
-        st.selected = vec![false; n];
-        st.labels = vec![None; n];
+        st.selected.clear();
+        st.selected.resize(n, false);
+        Self::clear_labels(st);
         st.hover = None;
         st.anchor = None;
         st.edit = None;
+        st.lead = None;
+        st.sole_since = None;
+        st.expand_ready = None;
+        st.fx.retain(|(fx, _)| !matches!(fx, Fx::Tile(_) | Fx::Press(_) | Fx::Expand(_)));
     }
 
     fn filter_text(&self) -> Option<String> {
@@ -868,7 +1098,8 @@ impl Grid {
 
     fn on_filter_changed(&self) {
         let hwnd = self.hwnd();
-        let text = {
+        app().everything.cancel(self.token);
+        let (global_search, cancel_drag) = {
             let mut st = self.st.borrow_mut();
             if st.filter.as_ref().is_some_and(TextInput::is_empty) {
                 st.filter = None;
@@ -878,21 +1109,21 @@ impl Grid {
             st.scroll_tw = None;
             st.hit_sel = None;
             st.hit_hover = None;
-            st.query_id = st.query_id.wrapping_add(1);
-            let text = st.filter.as_ref().map(TextInput::text).unwrap_or_default();
-            if text.chars().count() < 2 {
-                st.hits.clear();
-                st.hits_total = 0;
-            }
+            st.query_id = 0;
+            st.hits.clear();
+            st.hits_total = 0;
             if st.filter.is_some() && !st.items.is_empty() {
                 st.selected[0] = true;
                 st.anchor = Some(0);
             }
-            text
+            (st.filter.as_ref().is_some_and(|f| f.text().chars().nth(1).is_some()), Self::cancel_indexed_drag(&mut st))
         };
         unsafe {
+            if cancel_drag {
+                let _ = ReleaseCapture();
+            }
             let _ = KillTimer(Some(hwnd), TIMER_QUERY);
-            if text.chars().count() >= 2 && win::everything::ipc_window().is_some() {
+            if global_search {
                 SetTimer(Some(hwnd), TIMER_QUERY, 150, None);
             }
         }
@@ -945,27 +1176,34 @@ impl Grid {
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_QUERY);
         }
-        let Some(text) = self.filter_text().filter(|t| t.chars().count() >= 2) else { return };
-        let Some(ev) = win::everything::ipc_window() else { return };
-        let qid = self.st.borrow().query_id & 0xFFF;
-        let tag = win::everything::REPLY_TAG as u32 | (((self.token as u32) & 0xFFF) << 12) | qid;
-        // The reply may arrive re-entrantly during this call; no borrows are held.
-        if !win::everything::query(ev, app().host(), tag, &text, HITS_MAX) {
-            crate::log!("everything: query failed");
-        }
+        let Some(text) = self.filter_text().filter(|t| t.chars().nth(1).is_some()) else { return };
+        self.st.borrow_mut().query_id = app().everything.search(self.token, text, HITS_MAX);
     }
 
     /// Everything reply routed here by the host window.
     pub fn on_hits(&self, qid: u32, total: u32, hits: Vec<win::everything::Hit>) {
-        {
+        let cancel_drag = {
             let mut st = self.st.borrow_mut();
-            if qid != st.query_id & 0xFFF || st.filter.is_none() {
+            if qid != st.query_id || st.filter.is_none() {
                 return;
             }
             let here = st.dir.trim_end_matches('\\').to_lowercase();
             st.hits = hits.into_iter().filter(|h| h.dir.trim_end_matches('\\').to_lowercase() != here).collect();
             st.hits_total = total;
             st.hit_sel = None;
+            st.hit_hover = None;
+            st.fx.retain(|(f, _)| !matches!(f, Fx::Hit(_)));
+            if matches!(st.drag, Drag::PendingHit { .. }) {
+                st.drag = Drag::None;
+                true
+            } else {
+                false
+            }
+        };
+        if cancel_drag {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
         }
         self.clamp_scroll();
         render::invalidate(self.hwnd());
@@ -1022,38 +1260,54 @@ impl Grid {
 
     /// Replaces the drawer's tabs (one per configured grid), keeping the active tab.
     pub fn set_tabs(&self, tabs: Vec<Tab>) {
-        let (changed, idx) = {
+        if tabs.is_empty() {
+            let watch = {
+                let mut st = self.st.borrow_mut();
+                st.tabs.clear();
+                st.tab = 0;
+                st.dir.clear();
+                st.cfg.path.clear();
+                st.filter = None;
+                st.watch.take()
+            };
+            if let Some(watch) = watch {
+                win::watcher::unwatch(watch);
+            }
+            self.reload();
+            render::invalidate(self.hwnd());
+            return;
+        }
+        let idx = {
             let mut st = self.st.borrow_mut();
-            let current = st.tabs.get(st.tab).map(|t| t.path.clone());
-            let idx = current.and_then(|p| tabs.iter().position(|t| t.path == p)).unwrap_or(0);
-            let changed = st.tabs.get(idx).map(|t| &t.path) != tabs.get(idx).map(|t| &t.path) || st.tabs.is_empty();
+            let idx = st.tabs.get(st.tab).and_then(|p| tabs.iter().position(|t| t.path == p.path)).unwrap_or(0);
             st.tabs = tabs;
-            (changed, idx)
+            idx
         };
-        self.switch_tab(idx, changed);
+        self.switch_tab(idx, true);
+        render::invalidate(self.hwnd());
     }
 
     fn switch_tab(&self, i: usize, force: bool) {
-        let path = {
+        let (path, needs_reload) = {
             let mut st = self.st.borrow_mut();
             let Some(t) = st.tabs.get(i).cloned() else { return };
             if st.tab == i && !force {
                 return;
             }
             st.tab = i;
-            st.scroll = 0.0;
-            st.scroll_tw = None;
-            st.edit = None;
             st.cfg.path = t.path.clone();
-            st.dir = crate::config::expand_path(&t.path);
-            st.items.clear();
-            st.selected.clear();
-            st.labels.clear();
-            t.path
+            let dir = crate::config::expand_path(&t.path);
+            let needs_reload = dir != st.dir || st.reload_revision == 0;
+            st.dir = dir;
+            (t.path, needs_reload)
         };
-        crate::log!("drawer: tab {i} -> {path}");
-        self.reload();
-        app().watch_view(self);
+        if needs_reload {
+            crate::log!("drawer: tab {i} -> {path}");
+            app().watch_view(self);
+            self.reload();
+        } else {
+            render::invalidate(self.hwnd());
+        }
     }
 
     pub fn is_shown(&self) -> bool {
@@ -1155,17 +1409,13 @@ impl Grid {
     fn step_slide(&self, now: f64) -> bool {
         let hwnd = self.hwnd();
         let Some(mut sl) = self.st.borrow().slide else { return false };
+        let before = (sl.x.x.round() as i32, sl.y.x.round() as i32);
         let done = sl.x.step(now) & sl.y.step(now);
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                sl.x.x.round() as i32,
-                sl.y.x.round() as i32,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+        let after = (sl.x.x.round() as i32, sl.y.x.round() as i32);
+        if after != before {
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, after.0, after.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
         if done {
             self.st.borrow_mut().slide = None;
@@ -1268,6 +1518,9 @@ impl Grid {
         if let Ok(mut st) = self.st.try_borrow_mut() {
             let max = Self::max_scroll(&st, &m);
             st.scroll = st.scroll.clamp(0.0, max.max(0.0));
+            if st.scroll_tw.is_some_and(|tw| tw.target() > max) {
+                st.scroll_tw = None;
+            }
         }
     }
 
@@ -1288,20 +1541,17 @@ impl Grid {
         RectF::new(right - size, top, right, top + size)
     }
 
-    fn visible_buttons(st: &GridState) -> Vec<Button> {
+    fn visible_buttons(st: &GridState) -> &'static [Button] {
         if Self::capsule_look(st) {
             // Capsule: only the expand chevron (upstream `CompactExpandButton`).
-            return vec![Button::Fold];
+            return &[Button::Fold];
         }
-        let mut v = Vec::new();
-        if st.tabs.is_empty() {
-            v.push(Button::Add);
+        match (st.tabs.is_empty(), st.cfg.collapse == CollapseMode::Expanded) {
+            (true, true) => &[Button::Add, Button::More],
+            (true, false) => &[Button::Add, Button::More, Button::Fold],
+            (false, true) => &[Button::More],
+            (false, false) => &[Button::More, Button::Fold],
         }
-        v.push(Button::More);
-        if st.cfg.collapse != CollapseMode::Expanded {
-            v.push(Button::Fold);
-        }
-        v
     }
 
     fn to_dip(st: &GridState, x: i32, y: i32) -> (f32, f32) {
@@ -1310,30 +1560,49 @@ impl Grid {
     }
 
     fn selected_names(st: &GridState) -> Vec<String> {
-        st.items.iter().zip(&st.selected).filter(|(_, s)| **s).map(|(i, _)| i.name.clone()).collect()
+        st.items.iter().zip(st.selected.iter()).filter(|(_, s)| **s).map(|(i, _)| i.name.clone()).collect()
     }
 
     // ---- painting ------------------------------------------------------------------
 
-    fn paint(&self, hdc: windows::Win32::Graphics::Gdi::HDC) {
+    fn paint(&self, hdc: windows::Win32::Graphics::Gdi::HDC, dirty: RECT) -> Option<POINT> {
+        if dirty.right <= dirty.left || dirty.bottom <= dirty.top {
+            return self.ime_position.get();
+        }
         let app = app();
         let theme = app.theme.borrow().clone();
         let ap = app.cfg().appearance.clone();
         let m = self.metrics();
-        let Ok(mut st) = self.st.try_borrow_mut() else { return };
-        let (pw, ph) = st.size;
+        let Ok(mut st) = self.st.try_borrow_mut() else { return None };
         let dpi = st.dpi;
         let title = Self::title_of(&st);
         let st = &mut *st;
-        let t0 = std::time::Instant::now();
-        app.renderer.paint(hdc, pw, ph, dpi, |cv| {
+        st.ime_position = None;
+        let t0 = crate::util::log_enabled().then(std::time::Instant::now);
+        app.renderer.paint(hdc, dirty, dpi, |cv| {
             self.draw(cv, st, &theme, &ap, &m, &title);
         });
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        if ms > 12.0 {
+        if let Some(ms) = t0.map(|t| t.elapsed().as_secs_f32() * 1000.0).filter(|ms| *ms > 12.0) {
             crate::log!("paint {} took {ms:.1} ms", self.id);
         }
         app.schedule_idle_trim();
+        st.ime_position
+    }
+
+    fn update_ime(&self, position: Option<POINT>) {
+        if position == self.ime_position.replace(position) {
+            return;
+        }
+        let Some(pt) = position else { return };
+        let hwnd = self.hwnd();
+        unsafe {
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_invalid() {
+                let cf = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: pt, ..Default::default() };
+                let _ = ImmSetCompositionWindow(himc, &cf);
+                let _ = ImmReleaseContext(hwnd, himc);
+            }
+        }
     }
 
     fn draw(
@@ -1350,12 +1619,14 @@ impl Grid {
         let px = 1.0 / s;
         let (outer, inner) = theme::corner_radii(ap.corner);
         let full = RectF::new(0.0, 0.0, w, h);
-        cv.fill_round(full, outer, app().tint_color(th));
+        let tint = match self.material.get() {
+            win::material::Applied::SystemBackdrop => th.tint,
+            win::material::Applied::AccentBlur => th.tint.with_alpha(ap.tint.max(0.45)),
+            win::material::Applied::Solid => th.tint.with_alpha(0.94),
+        };
+        cv.fill_round(full, outer, tint);
         let now = motion::now_ms();
         Self::sync_fx(st, now);
-        if matches!(st.fold, Fold::Animating { .. }) {
-            st.wants_frame = true;
-        }
 
         // ---- title row / capsule ----
         let capsule = Self::capsule_look(st);
@@ -1402,7 +1673,6 @@ impl Grid {
                 th.text,
             );
         }
-        let _ = buttons;
         self.draw_buttons(cv, st, th, inner, now);
         if let Some(None) = st.drop_hl {
             cv.stroke_round(full.inset(1.0, 1.0), (outer - 1.0).max(0.0), th.neutral_line, 1.5);
@@ -1412,18 +1682,26 @@ impl Grid {
 
         // ---- content ----
         let area = Self::content_area(st);
-        let group = Self::body_transition(st)
+        let transition = Self::body_transition(st);
+        if transition.is_some_and(|(opacity, _, _)| opacity <= 0.0) {
+            self.draw_toast(cv, st, th, now);
+            Self::draw_glow(cv, st, th, now);
+            return;
+        }
+        let group = transition
             .map(|(o, dy, k)| cv.push_group(RectF::new(0.0, Self::title_h(), w, h), o, dy, k))
             .unwrap_or(false);
         if let Some(err) = &st.error {
             let msg = format!("{err}\n{}", st.dir);
             self.message(cv, area, &msg, th);
         } else if st.items.is_empty() && st.hits.is_empty() {
-            let msg = match &st.filter {
-                Some(f) => crate::i18n::trf("grid.no_match", &[&f.text()]),
-                None => crate::i18n::tr("grid.empty"),
-            };
-            self.message(cv, area, &msg, th);
+            if !st.reload_pending || st.snapshot_loaded {
+                let msg = match &st.filter {
+                    Some(f) => crate::i18n::trf("grid.no_match", &[&f.text()]),
+                    None => crate::i18n::tr("grid.empty"),
+                };
+                self.message(cv, area, &msg, th);
+            }
         } else {
             if !st.items.is_empty() {
                 self.draw_tiles(cv, st, th, ap, m, area, inner, s);
@@ -1511,8 +1789,8 @@ impl Grid {
     fn draw_toast(&self, cv: &Canvas, st: &GridState, th: &theme::Theme, now: f64) {
         let Some((text, t0)) = &st.toast else { return };
         let age = now - t0;
-        let o = (motion::track(age as f32, 0.0, 120.0)
-            * (1.0 - motion::track(age as f32, (TOAST_MS - 220.0) as f32, TOAST_MS as f32)))
+        let o = (motion::track(age as f32, 0.0, TOAST_FADE_IN_MS as f32)
+            * (1.0 - motion::track(age as f32, (TOAST_MS - TOAST_FADE_OUT_MS) as f32, TOAST_MS as f32)))
         .clamp(0.0, 1.0);
         if o <= 0.0 {
             return;
@@ -1524,7 +1802,7 @@ impl Grid {
             .and_then(|f| renderer.layout(text, &f, w - 40.0, 30.0))
             .map_or(60.0, |l| render::text_width(&l));
         let pw = (tw + 24.0).min(w - 16.0);
-        let rise = 6.0 * (1.0 - motion::out_cubic(motion::track(age as f32, 0.0, 160.0)));
+        let rise = 6.0 * (1.0 - motion::out_cubic(motion::track(age as f32, 0.0, TOAST_RISE_MS as f32)));
         let r = RectF::new((w - pw) / 2.0, h - 42.0 + rise, (w + pw) / 2.0, h - 14.0 + rise);
         let (bg, line) = if th.dark {
             (Rgba::argb(0xF22C2C2C), Rgba::argb(0x24FFFFFF))
@@ -1538,7 +1816,7 @@ impl Grid {
 
     fn draw_buttons(&self, cv: &Canvas, st: &GridState, th: &theme::Theme, inner: f32, now: f64) {
         let capsule = Self::capsule_look(st);
-        for b in Self::visible_buttons(st) {
+        for &b in Self::visible_buttons(st) {
             let br = Self::button_rect(st, b);
             let kp = Self::fx(st, Fx::PressButton(b), now);
             let fill = th.hover.scale_alpha(Self::fx(st, Fx::Button(b), now)).mix(th.pressed, kp);
@@ -1577,12 +1855,10 @@ impl Grid {
         let iy = snap((h - ic) / 2.0);
         if grip < 0.999 {
             let icon_r = RectF::new(ix, iy, ix + ic, iy + ic);
-            if grip > 0.001 {
-                cv.push_group(icon_r.inset(-1.0, -1.0), 1.0 - grip, 0.0, 1.0);
-                cv.vector(crate::ui::vector::LAPTOP, 20.0, icon_r);
+            let group = grip > 0.001 && cv.push_group(icon_r.inset(-1.0, -1.0), 1.0 - grip, 0.0, 1.0);
+            cv.vector(crate::ui::vector::LAPTOP, 20.0, icon_r);
+            if group {
                 cv.pop_group();
-            } else {
-                cv.vector(crate::ui::vector::LAPTOP, 20.0, icon_r);
             }
         }
         if grip > 0.001 {
@@ -1635,8 +1911,8 @@ impl Grid {
         if st.error.is_some() {
             return String::new();
         }
-        let count = crate::i18n::tr_n("capsule.count", st.all_items.len());
-        match st.all_items.iter().filter(|i| i.mtime != 0).max_by_key(|i| i.mtime) {
+        let count = crate::i18n::tr_n("capsule.count", st.items.all.len());
+        match st.latest_item.and_then(|idx| st.items.all.get(idx)) {
             Some(latest) => format!("{} · {count}", latest.display),
             None => count,
         }
@@ -1707,20 +1983,30 @@ impl Grid {
     ) {
         let gl = Self::grid_layout(st, m);
         let renderer = cv.renderer();
-        let label_fmt = renderer.text_format(m.text, DWRITE_FONT_WEIGHT_NORMAL, Align::Center, Wrap::Multi, false);
+        let label_fmt = (m.lines > 0)
+            .then(|| renderer.text_format(m.text, DWRITE_FONT_WEIGHT_NORMAL, Align::Center, Wrap::Multi, false))
+            .flatten();
         let icon_px = (m.icon * s).round().max(16.0) as u32;
         let snap = |v: f32| (v * s).round() / s;
         let shadow = ap.text_shadow.then_some(th.shadow);
         let editing = st.edit.as_ref().filter(|e| !e.title).map(|e| e.index);
         let now = motion::now_ms();
         let radius = theme::tile_radius(inner);
-        let expanded = Self::name_expansion(st, now);
+        let visible = gl.visible(area.h(), st.scroll);
+        let retain_start = visible.start.saturating_sub(visible.len());
+        let retain_end = visible.end.saturating_add(visible.len());
+        st.labels.retain(|i, _| (retain_start..retain_end).contains(i));
+        let expanded = label_fmt
+            .as_ref()
+            .and_then(|_| Self::name_expansion(st, now))
+            .filter(|i| visible.contains(i) && gl.tile_rect(m, *i, st.scroll).intersects(&area));
         cv.clip(area);
         let (bmp_rt, generation) = cv.bitmap_target();
         let mut icons = app().icons.borrow_mut();
-        for i in gl.visible(area.h(), st.scroll) {
+        let tiles_are_transformed = matches!(st.fold, Fold::Animating { .. });
+        for i in visible {
             let r = gl.tile_rect(m, i, st.scroll);
-            if r.b < area.t || r.t > area.b {
+            if r.b < area.t || r.t > area.b || (!tiles_are_transformed && !r.inset(-2.0, -2.0).intersects(&cv.dirty)) {
                 continue;
             }
             let sel = st.selected.get(i).copied().unwrap_or(false);
@@ -1746,8 +2032,7 @@ impl Grid {
             let iy = snap(r.t + m.pad_y);
             let icon_rect = RectF::new(ix, iy, ix + icon_px as f32 / s, iy + icon_px as f32 / s);
             let key = item.icon_key_with(&st.dir, ap.thumbnails);
-            let sample = shell::join(&st.dir, &item.name);
-            match icons.get(&key, icon_px, &sample, &bmp_rt, generation) {
+            match icons.get(key, icon_px, || shell::join(&st.dir, &item.name), bmp_rt, generation) {
                 Some(bmp) => cv.bitmap_fit(&bmp, icon_rect, if item.attrs & 0x2 != 0 { 0.55 } else { 1.0 }),
                 None => {
                     // Upstream loading placeholder: 36-unit box, 2 margin, radius 8, 1 px card stroke.
@@ -1757,13 +2042,14 @@ impl Grid {
                     cv.stroke_round(pr.inset(0.5 / s, 0.5 / s), 8.0 * k, th.placeholder_stroke, 1.0 / s);
                 }
             }
-            if m.lines > 0 && editing != Some(i) && !is_expanded {
-                if st.labels.get(i).is_some_and(Option::is_none)
-                    && let Some(fmt) = &label_fmt
+            if editing != Some(i) {
+                if let Some(fmt) = &label_fmt
+                    && let std::collections::hash_map::Entry::Vacant(entry) = st.labels.entry(i)
+                    && let Some(label) = renderer.layout(&item.display, fmt, m.label_w, m.line_h * m.lines as f32)
                 {
-                    st.labels[i] = renderer.layout(&item.display, fmt, m.label_w, m.line_h * m.lines as f32);
+                    entry.insert(label);
                 }
-                if let Some(Some(l)) = st.labels.get(i) {
+                if !is_expanded && let Some(l) = st.labels.get(&i) {
                     let lx = r.l + (r.w() - m.label_w) / 2.0;
                     let ly = iy + m.icon + m.spacing;
                     cv.text_layout_shadowed(l, lx, ly, th.text, shadow);
@@ -1787,11 +2073,7 @@ impl Grid {
         if !st.active || st.edit.is_some() || !matches!(st.drag, Drag::None | Drag::Pending { .. }) {
             return None;
         }
-        let mut it = st.selected.iter().enumerate().filter(|(_, s)| **s);
-        let (i, _) = it.next()?;
-        if it.next().is_some() {
-            return None;
-        }
+        let i = st.selected.sole()?;
         match st.expand_ready {
             Some((j, t)) if j == i && now < t => None,
             _ => Some(i),
@@ -1819,20 +2101,21 @@ impl Grid {
         let ly = snap(r.t + m.pad_y) + m.icon + m.spacing;
         let lx = r.l + (r.w() - m.label_w) / 2.0;
         let Some(fmt) = fmt else { return };
-        let Some(full) = st.items.get(i).and_then(|it| cv.renderer().layout(&it.display, fmt, m.label_w, 4000.0))
-        else {
-            return;
-        };
-        let mut tm = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-        unsafe {
-            let _ = full.GetMetrics(&mut tm);
-        }
-        let trimmed = tm.height > m.line_h * m.lines.max(1) as f32 + 0.5;
         let k = Self::fx(st, Fx::Expand(i), now);
-        // Not trimmed: the normal selected look stays (drawn as usual next frame).
+        if !st.expanded_label.as_ref().is_some_and(|l| l.index == i) {
+            let Some(layout) = cv.renderer().layout(&st.items[i].display, fmt, m.label_w, 4000.0) else { return };
+            let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            unsafe {
+                let _ = layout.GetMetrics(&mut metrics);
+            }
+            st.expanded_label =
+                Some(ExpandedLabel { index: i, layout, full_height: metrics.height, max_height: 4000.0 });
+        }
+        let Some(full) = st.expanded_label.as_mut() else { return };
+        let trimmed = full.full_height > m.line_h * m.lines as f32 + 0.5;
         let (fill, ring) =
             if st.active { (th.selected, th.selected_border) } else { (th.selected_unfocused, Rgba::argb(0)) };
-        let bottom = if trimmed { (ly + tm.height + 3.0).min(area.b - 2.0).max(r.b) } else { r.b };
+        let bottom = if trimmed { (ly + full.full_height + 3.0).min(area.b - 2.0).max(r.b) } else { r.b };
         let o = r.l;
         let box_r = RectF::new(o, r.t, r.r, bottom);
         let alpha = if trimmed { motion::lerp(0.55, 1.0, k) } else { 1.0 };
@@ -1840,10 +2123,11 @@ impl Grid {
         cv.stroke_round(box_r.inset(0.5 / s, 0.5 / s), radius, ring.scale_alpha(alpha), 1.0 / s);
         if trimmed {
             let max_h = (bottom - ly).max(m.line_h);
-            if let Some(l) = cv.renderer().layout(&st.items[i].display, fmt, m.label_w, max_h) {
-                cv.text_layout_shadowed(&l, lx, ly, th.text.scale_alpha(alpha), shadow);
+            if full.max_height != max_h && unsafe { full.layout.SetMaxHeight(max_h).is_ok() } {
+                full.max_height = max_h;
             }
-        } else if let Some(Some(l)) = st.labels.get(i) {
+            cv.text_layout_shadowed(&full.layout, lx, ly, th.text.scale_alpha(alpha), shadow);
+        } else if let Some(l) = st.labels.get(&i) {
             cv.text_layout_shadowed(l, lx, ly, th.text, shadow);
         }
     }
@@ -1869,7 +2153,7 @@ impl Grid {
     }
 
     /// Search pill replacing the title while filtering.
-    fn draw_filter_pill(&self, cv: &Canvas, st: &GridState, th: &theme::Theme, icon_r: RectF, inner: f32, s: f32) {
+    fn draw_filter_pill(&self, cv: &Canvas, st: &mut GridState, th: &theme::Theme, icon_r: RectF, inner: f32, s: f32) {
         let clear = Self::filter_clear_rect(st);
         let pill = RectF::new(icon_r.l - 6.0, 7.0, clear.r + 2.0, Self::title_h() - 9.0);
         cv.fill_round(pill, inner + 2.0, th.selected);
@@ -1891,19 +2175,7 @@ impl Grid {
             cv.line(caret_x + 1.0, 12.0, caret_x + 1.0, Self::title_h() - 14.0, th.text, 1.0 / s);
         }
         cv.glyph(GLYPH_CLEAR, clear, 10.0, th.text_secondary);
-        let hwnd = self.hwnd();
-        unsafe {
-            let himc = ImmGetContext(hwnd);
-            if !himc.is_invalid() {
-                let cf = COMPOSITIONFORM {
-                    dwStyle: CFS_POINT,
-                    ptCurrentPos: POINT { x: (caret_x * s) as i32, y: (8.0 * s) as i32 },
-                    ..Default::default()
-                };
-                let _ = ImmSetCompositionWindow(himc, &cf);
-                let _ = ImmReleaseContext(hwnd, himc);
-            }
-        }
+        st.ime_position = Some(POINT { x: (caret_x * s) as i32, y: (8.0 * s) as i32 });
     }
 
     /// "Everything" global results below the local tiles.
@@ -1936,6 +2208,9 @@ impl Grid {
                 continue;
             }
             let row = RectF::new(area.l, y + 1.0, area.r - 4.0, y + HITS_ROW_H - 1.0);
+            if !matches!(st.fold, Fold::Animating { .. }) && !row.intersects(&cv.dirty) {
+                continue;
+            }
             let k = Self::fx(st, Fx::Hit(i), motion::now_ms());
             let fill =
                 if st.hit_sel == Some(i) { th.selected.mix(th.selected_hover, k) } else { th.hover.scale_alpha(k) };
@@ -1944,7 +2219,7 @@ impl Grid {
             let iy = ((row.t + (row.h() - 18.0) / 2.0) * s).round() / s;
             let icon_rect = RectF::new(ix, iy, ix + icon_px as f32 / s, iy + icon_px as f32 / s);
             let key = shell::items::key_for(&h.dir, &h.name, h.is_dir);
-            match icons.get(&key, icon_px, &h.full_path(), &bmp_rt, generation) {
+            match icons.get(key, icon_px, || h.full_path(), bmp_rt, generation) {
                 Some(b) => cv.bitmap(&b, icon_rect, 1.0),
                 None => cv.fill_round(icon_rect.inset(1.0, 1.0), 4.0, th.placeholder),
             }
@@ -2031,20 +2306,7 @@ impl Grid {
         let caret_x = (tx + x).round_ties_even();
         cv.line(caret_x, ty + y, caret_x, ty + y + hm.height.max(line_h - 2.0), fg, 1.0 / s);
         edit.layout = Some((layout, tx, ty));
-        // Keep the IME candidate window next to the caret.
-        let hwnd = self.hwnd();
-        unsafe {
-            let himc = ImmGetContext(hwnd);
-            if !himc.is_invalid() {
-                let cf = COMPOSITIONFORM {
-                    dwStyle: CFS_POINT,
-                    ptCurrentPos: POINT { x: (caret_x * s) as i32, y: ((ty + y) * s) as i32 },
-                    ..Default::default()
-                };
-                let _ = ImmSetCompositionWindow(himc, &cf);
-                let _ = ImmReleaseContext(hwnd, himc);
-            }
-        }
+        st.ime_position = Some(POINT { x: (caret_x * s) as i32, y: ((ty + y) * s) as i32 });
     }
 
     // ---- input ----------------------------------------------------------------------
@@ -2060,7 +2322,7 @@ impl Grid {
 
     fn hit_button(&self, x: f32, y: f32) -> Option<Button> {
         let st = self.st.borrow();
-        Self::visible_buttons(&st).into_iter().find(|b| Self::button_rect(&st, *b).contains(x, y))
+        Self::visible_buttons(&st).iter().copied().find(|b| Self::button_rect(&st, *b).contains(x, y))
     }
 
     fn in_title(&self, y: f32) -> bool {
@@ -2139,8 +2401,7 @@ impl Grid {
             let dbl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as f64;
             let armed = {
                 let st = self.st.borrow();
-                let sole =
-                    st.selected.iter().filter(|s| **s).count() == 1 && st.selected.get(i).copied().unwrap_or(false);
+                let sole = st.selected.sole() == Some(i);
                 let settled = matches!(st.sole_since, Some((j, t)) if j == i && now - t >= dbl);
                 let m = self.metrics();
                 let r = Self::grid_layout(&st, &m).tile_rect(&m, i, st.scroll);
@@ -2167,8 +2428,7 @@ impl Grid {
                     st.anchor = Some(i);
                 } else {
                     if !st.selected[i] {
-                        st.selected.iter_mut().for_each(|s| *s = false);
-                        st.selected[i] = true;
+                        st.selected.only(Some(i));
                     }
                     st.anchor = Some(i);
                 }
@@ -2299,27 +2559,19 @@ impl Grid {
                 }
             }
             Drag::Marquee { x0, y0, .. } => {
-                let m = self.metrics();
-                {
+                let (dy, area) = {
                     let mut st = self.st.borrow_mut();
                     let (dx, dy) = Self::to_dip(&st, x, y);
                     let sy = dy + st.scroll;
-                    st.drag = Drag::Marquee { x0, y0, x1: dx, y1: sy };
-                    let area = Self::content_area(&st);
-                    if dy < area.t + AUTOSCROLL_ZONE || dy > area.b - AUTOSCROLL_ZONE {
-                        unsafe { SetTimer(Some(hwnd), TIMER_AUTOSCROLL, 32, None) };
+                    Self::update_marquee(&mut st, &self.metrics(), x0, y0, dx, sy);
+                    (dy, Self::content_area(&st))
+                };
+                if dy < area.t + AUTOSCROLL_ZONE || dy > area.b - AUTOSCROLL_ZONE {
+                    if !self.autoscroll_armed.get() {
+                        self.autoscroll_armed.set(unsafe { SetTimer(Some(hwnd), TIMER_AUTOSCROLL, 32, None) } != 0);
                     }
-                    let sel = RectF::new(x0.min(dx), y0.min(sy), x0.max(dx), y0.max(sy));
-                    let gl = Self::grid_layout(&st, &m);
-                    let ctrl = key_down(VK_CONTROL);
-                    for i in 0..st.items.len() {
-                        let hit = gl.tile_rect(&m, i, 0.0).intersects(&sel);
-                        if hit {
-                            st.selected[i] = true;
-                        } else if !ctrl {
-                            st.selected[i] = false;
-                        }
-                    }
+                } else {
+                    self.stop_autoscroll();
                 }
                 render::invalidate(hwnd);
             }
@@ -2334,10 +2586,14 @@ impl Grid {
                     }
                 }
                 let (dx, dy) = Self::to_dip(&self.st.borrow(), x, y);
-                if !self.is_collapsed() && Self::content_area(&self.st.borrow()).contains(dx, dy) {
-                    let shown = self.st.borrow().bar.target() > 0.5;
-                    if !shown {
-                        Self::bar_show(&mut self.st.borrow_mut(), hwnd);
+                {
+                    let mut st = self.st.borrow_mut();
+                    if matches!(st.fold, Fold::Expanded)
+                        && st.bar.target() <= 0.5
+                        && Self::content_area(&st).contains(dx, dy)
+                        && Self::max_scroll(&st, &self.metrics()) > 0.5
+                    {
+                        Self::bar_show(&mut st, hwnd);
                     }
                 }
                 let tile = self.hit_tile(dx, dy);
@@ -2368,17 +2624,12 @@ impl Grid {
             let _ = ReleaseCapture();
         }
         let (dx, dy) = Self::to_dip(&self.st.borrow(), x, y);
-        unsafe {
-            let _ = KillTimer(Some(hwnd), TIMER_AUTOSCROLL);
-        }
+        self.stop_autoscroll();
         match drag {
             Drag::Pending { index: Some(i), .. } => {
                 if !key_down(VK_CONTROL) && !key_down(VK_SHIFT) {
                     let mut st = self.st.borrow_mut();
-                    st.selected.iter_mut().for_each(|s| *s = false);
-                    if let Some(s) = st.selected.get_mut(i) {
-                        *s = true;
-                    }
+                    st.selected.only(Some(i));
                     st.lead = Some(i);
                 }
                 // A fresh pointer selection expands its name only after a
@@ -2429,9 +2680,8 @@ impl Grid {
 
     /// Records when the selection became a single item (slow-click rename gate).
     fn note_selection(st: &mut GridState, now: f64) {
-        let mut it = st.selected.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i);
-        st.sole_since = match (it.next(), it.next()) {
-            (Some(i), None) => match st.sole_since {
+        st.sole_since = match st.selected.sole() {
+            Some(i) => match st.sole_since {
                 Some((j, t)) if j == i => Some((j, t)),
                 _ => Some((i, now)),
             },
@@ -2550,8 +2800,7 @@ impl Grid {
                 {
                     let mut st = self.st.borrow_mut();
                     if !st.selected[i] {
-                        st.selected.iter_mut().for_each(|s| *s = false);
-                        st.selected[i] = true;
+                        st.selected.only(Some(i));
                         st.anchor = Some(i);
                     }
                 }
@@ -2696,10 +2945,7 @@ impl Grid {
                 layout: None,
                 surrogate: None,
             });
-            st.selected.iter_mut().for_each(|s| *s = false);
-            if let Some(s) = st.selected.get_mut(index) {
-                *s = true;
-            }
+            st.selected.only(Some(index));
         }
         self.ensure_visible(index);
         unsafe {
@@ -2932,7 +3178,7 @@ impl Grid {
                 if !any && self.kind == Kind::Drawer {
                     app().hide_drawer();
                 }
-                self.st.borrow_mut().selected.iter_mut().for_each(|s| *s = false);
+                self.st.borrow_mut().selected.only(None);
                 render::invalidate(hwnd);
             }
             _ => return false,
@@ -2985,8 +3231,7 @@ impl Grid {
                 st.selected[a.min(next)..=a.max(next)].iter_mut().for_each(|s| *s = true);
                 st.anchor = Some(a);
             } else if !ctrl {
-                st.selected.iter_mut().for_each(|s| *s = false);
-                st.selected[next] = true;
+                st.selected.only(Some(next));
                 st.anchor = Some(next);
             }
             st.lead = Some(next);
@@ -3066,7 +3311,7 @@ impl Grid {
         true
     }
 
-    fn on_wheel(&self, delta: i32, screen: POINT) {
+    fn on_wheel(&self, delta: i32, control: bool, screen: POINT) {
         if self.kind == Kind::Drawer {
             let mut p = screen;
             unsafe {
@@ -3078,39 +3323,49 @@ impl Grid {
                     let st = self.st.borrow();
                     (st.tab, st.tabs.len())
                 };
-                if n > 1 {
-                    let next = if delta < 0 { (tab + 1) % n } else { (tab + n - 1) % n };
+                let notches = self.wheel_notches(delta);
+                if n > 1 && notches != 0 {
+                    let next = (tab as isize - notches as isize).rem_euclid(n as isize) as usize;
                     self.switch_tab(next, false);
                 }
                 return;
             }
         }
-        if key_down(VK_CONTROL) && self.kind == Kind::Desktop {
-            self.zoom_icons(delta);
+        if control && self.kind == Kind::Desktop {
+            self.zoom_icons(self.wheel_notches(delta));
             return;
         }
+        self.wheel_remainder.set(0);
         let m = self.metrics();
         let hwnd = self.hwnd();
-        {
+        let close_editor = {
             let mut st = self.st.borrow_mut();
             if !matches!(st.fold, Fold::Expanded) {
                 return;
             }
-            if st.edit.as_ref().is_some_and(|e| !e.title) {
+            let close_editor = st.edit.as_ref().is_some_and(|e| !e.title);
+            if close_editor {
                 st.edit = None;
             }
-            Self::bar_show(&mut st, hwnd);
             let max = Self::max_scroll(&st, &m);
+            if max > 0.5 {
+                Self::bar_show(&mut st, hwnd);
+            }
             let step = m.cell_h() * 0.75;
             let now = motion::now_ms();
             // Glide toward the accumulated target; successive notches retarget smoothly.
             let mut tw = st.scroll_tw.unwrap_or(Tween::at(st.scroll));
-            let target = (tw.target() - delta as f32 / 120.0 * step).clamp(0.0, max);
-            tw.set(target, SCROLL_MS, now);
-            st.scroll_tw = Some(tw);
-            st.wants_frame = true;
+            let target = (tw.target() - delta as f32 / WHEEL_DELTA as f32 * step).clamp(0.0, max);
+            if (target - tw.target()).abs() > 0.001 {
+                tw.set(target, SCROLL_MS, now);
+                st.scroll_tw = Some(tw);
+            }
+            close_editor
+        };
+        // The frame clock paints scroll and scrollbar changes together.
+        if close_editor {
+            render::invalidate(hwnd);
         }
-        render::invalidate(self.hwnd());
     }
 
     /// Marquee near the top/bottom edge scrolls, faster the closer it gets.
@@ -3139,17 +3394,7 @@ impl Grid {
             st.scroll_tw = None;
             st.scroll = (st.scroll + v * 0.35).clamp(0.0, max);
             let sy = dy.clamp(area.t, area.b) + st.scroll;
-            st.drag = Drag::Marquee { x0, y0, x1: dx, y1: sy };
-            let sel = RectF::new(x0.min(dx), y0.min(sy), x0.max(dx), y0.max(sy));
-            let gl = Self::grid_layout(&st, &m);
-            let ctrl = key_down(VK_CONTROL);
-            for i in 0..st.items.len() {
-                if gl.tile_rect(&m, i, 0.0).intersects(&sel) {
-                    st.selected[i] = true;
-                } else if !ctrl {
-                    st.selected[i] = false;
-                }
-            }
+            Self::update_marquee(&mut st, &m, x0, y0, dx, sy);
             v != 0.0 && (st.scroll - before).abs() > 0.01
         };
         render::invalidate(hwnd);
@@ -3158,9 +3403,26 @@ impl Grid {
         }
     }
 
+    fn update_marquee(st: &mut GridState, m: &TileMetrics, x0: f32, y0: f32, x1: f32, y1: f32) {
+        st.drag = Drag::Marquee { x0, y0, x1, y1 };
+        let sel = RectF::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+        let gl = Self::grid_layout(st, m);
+        if !key_down(VK_CONTROL) {
+            st.selected.fill(false);
+        }
+        let selected = &mut *st.selected;
+        for i in gl.visible(sel.h(), sel.t - gl.origin_y) {
+            if gl.tile_rect(m, i, 0.0).intersects(&sel) {
+                selected[i] = true;
+            }
+        }
+    }
+
     fn stop_autoscroll(&self) {
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd()), TIMER_AUTOSCROLL);
+        if self.autoscroll_armed.replace(false) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd()), TIMER_AUTOSCROLL);
+            }
         }
     }
 
@@ -3303,17 +3565,24 @@ impl Grid {
 
     /// Ctrl+wheel steps this grid's icon size through upstream's
     /// `FileWidgetIconSizePolicy` (24…56) and confirms it with a toast.
-    fn zoom_icons(&self, delta: i32) {
+    fn wheel_notches(&self, delta: i32) -> i32 {
+        let accumulated = self.wheel_remainder.get() + delta;
+        self.wheel_remainder.set(accumulated % WHEEL_DELTA as i32);
+        accumulated / WHEEL_DELTA as i32
+    }
+
+    fn zoom_icons(&self, notches: i32) {
         const STEPS: [f32; 7] = [24.0, 28.0, 32.0, 36.0, 40.0, 48.0, 56.0];
-        if delta == 0 {
+        if notches == 0 {
             return;
         }
         let cur = self.metrics().icon;
-        let next = if delta > 0 {
-            STEPS.iter().copied().find(|s| *s > cur + 0.01).unwrap_or(STEPS[6])
+        let next = if notches > 0 {
+            STEPS.partition_point(|s| *s <= cur + 0.01) as i32 + notches - 1
         } else {
-            STEPS.iter().rev().copied().find(|s| *s < cur - 0.01).unwrap_or(STEPS[0])
+            STEPS.partition_point(|s| *s < cur - 0.01) as i32 + notches
         };
+        let next = STEPS[next.clamp(0, STEPS.len() as i32 - 1) as usize];
         if (next - cur).abs() < 0.01 {
             return;
         }
@@ -3355,7 +3624,7 @@ impl Grid {
             return;
         }
         let r = self.expanded_rect();
-        let mons = monitors::enumerate();
+        let mons = app().monitors();
         let Some(m) = monitors::for_rect(&mons, &r) else { return };
         let dip = monitors::to_dip(m, &r);
         {
@@ -3370,14 +3639,18 @@ impl Grid {
 
     fn handle(&self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let hwnd = self.hwnd();
+        if let Some(r) = menu::handle_menu_msg(hwnd, msg, wp, lp) {
+            return Some(r);
+        }
         match msg {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-                self.paint(hdc);
+                let position = self.paint(hdc, ps.rcPaint);
                 unsafe {
                     let _ = EndPaint(hwnd, &ps);
                 }
+                self.update_ime(position);
                 Some(LRESULT(0))
             }
             WM_ERASEBKGND => Some(LRESULT(1)),
@@ -3409,6 +3682,17 @@ impl Grid {
                     }
                     TIMER_AUTOSCROLL => self.autoscroll_tick(),
                     TIMER_TIP => self.show_tooltip(),
+                    TIMER_TOAST_FADE => {
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), TIMER_TOAST_FADE);
+                        }
+                        if let Some((_, start)) = self.st.borrow().toast {
+                            let remaining = start + TOAST_MS - TOAST_FADE_OUT_MS - motion::now_ms();
+                            if remaining > 0.0 {
+                                unsafe { SetTimer(Some(hwnd), TIMER_TOAST_FADE, remaining.ceil() as u32, None) };
+                            }
+                        }
+                    }
                     TIMER_TIP_HIDE => {
                         unsafe {
                             let _ = KillTimer(Some(hwnd), TIMER_TIP_HIDE);
@@ -3427,11 +3711,7 @@ impl Grid {
                         }
                         let sole = {
                             let st = self.st.borrow();
-                            let mut it = st.selected.iter().enumerate().filter(|(_, s)| **s);
-                            match (it.next(), it.next()) {
-                                (Some((i, _)), None) if matches!(st.drag, Drag::None) => Some(i),
-                                _ => None,
-                            }
+                            matches!(st.drag, Drag::None).then(|| st.selected.sole()).flatten()
                         };
                         if let Some(i) = sole {
                             self.begin_rename(i);
@@ -3448,6 +3728,7 @@ impl Grid {
                 Some(LRESULT(0))
             }
             WM_DPICHANGED => {
+                app().invalidate_monitors();
                 let dpi = crate::util::hiword(wp.0) as u32;
                 if let Ok(mut st) = self.st.try_borrow_mut() {
                     st.dpi = dpi;
@@ -3500,6 +3781,7 @@ impl Grid {
                 Some(LRESULT(if covered { MA_NOACTIVATE as isize } else { MA_ACTIVATE as isize }))
             }
             WM_ACTIVATE => {
+                self.ime_position.set(None);
                 let active = (wp.0 & 0xFFFF) != 0;
                 if let Ok(mut st) = self.st.try_borrow_mut() {
                     st.active = active;
@@ -3581,6 +3863,9 @@ impl Grid {
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
+                if lp.0 != hwnd.0 as isize {
+                    self.stop_autoscroll();
+                }
                 let was_move = match self.st.try_borrow_mut() {
                     Ok(mut st) => {
                         let m = matches!(st.drag, Drag::Move { .. });
@@ -3593,13 +3878,19 @@ impl Grid {
                     Err(_) => false,
                 };
                 if was_move {
+                    self.set_glow([false; 4]);
                     self.persist_rect();
                 }
+                render::invalidate(hwnd);
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
                 self.hide_tooltip();
-                self.on_wheel(crate::util::wheel_delta(wp), POINT { x: x_lparam(lp), y: y_lparam(lp) });
+                self.on_wheel(
+                    crate::util::wheel_delta(wp),
+                    wp.0 & MK_CONTROL.0 as usize != 0,
+                    POINT { x: x_lparam(lp), y: y_lparam(lp) },
+                );
                 Some(LRESULT(0))
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -3618,6 +3909,11 @@ impl Grid {
                     self.filter_char(wp.0 as u16);
                     return Some(LRESULT(0));
                 }
+                None
+            }
+            WM_IME_STARTCOMPOSITION => {
+                let position = self.ime_position.take();
+                self.update_ime(position);
                 None
             }
             WM_NOTIFY => self.on_notify(lp),
@@ -3647,6 +3943,7 @@ impl Grid {
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
+                self.stop_autoscroll();
                 unsafe {
                     let _ = RevokeDragDrop(hwnd);
                     let _ = KillTimer(Some(hwnd), TIMER_COLLAPSE);
@@ -3654,12 +3951,12 @@ impl Grid {
                     let _ = KillTimer(Some(hwnd), TIMER_QUERY);
                     for t in [
                         TIMER_BAR,
-                        TIMER_AUTOSCROLL,
                         TIMER_EXPAND,
                         TIMER_SLOW_RENAME,
                         TIMER_REBED,
                         TIMER_TIP,
                         TIMER_TIP_HIDE,
+                        TIMER_TOAST_FADE,
                     ] {
                         let _ = KillTimer(Some(hwnd), t);
                     }
@@ -3687,7 +3984,7 @@ impl DropHost for Grid {
         }
         let (dx, dy, dir) = {
             let st = self.st.try_borrow().ok()?;
-            if st.error.is_some() {
+            if st.error.is_some() || st.dir.is_empty() {
                 return None;
             }
             let (dx, dy) = Self::to_dip(&st, p.x, p.y);
@@ -3731,9 +4028,14 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         if msg == WM_NCCREATE {
             let cs = &*(lp.0 as *const CREATESTRUCTW);
             let ptr = cs.lpCreateParams as *const Grid;
+            let result = DefWindowProcW(hwnd, msg, wp, lp);
+            if result.0 == 0 || ptr.is_null() {
+                return LRESULT(0);
+            }
+            Rc::increment_strong_count(ptr);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             (*ptr).hwnd.set(hwnd);
-            return DefWindowProcW(hwnd, msg, wp, lp);
+            return result;
         }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Grid;
         if ptr.is_null() {

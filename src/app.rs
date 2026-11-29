@@ -3,9 +3,12 @@
 //! window can be re-created (e.g. after an Explorer crash).
 
 use std::cell::{Cell, Ref, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
@@ -23,6 +26,7 @@ use crate::config::{Appearance, Config, ConfigStore, Edge, GridCfg, Material, Mo
 use crate::i18n::{tr, tr_n, trf};
 use crate::layout::TileMetrics;
 use crate::shell::icons::IconCache;
+use crate::shell::items::FolderLoader;
 use crate::shell::menu::{self, Extra};
 use crate::theme::{self, Rgba, Theme};
 use crate::ui::grid::{self, Grid, Kind, Tab};
@@ -37,6 +41,8 @@ pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_ICON: u32 = WM_APP + 2;
 pub const WM_APP_FS: u32 = WM_APP + 3;
 pub const WM_APP_APPBAR: u32 = WM_APP + 4;
+pub const WM_APP_FOLDER: u32 = WM_APP + 5;
+const WM_APP_SORT: u32 = WM_APP + 6;
 
 const HOTKEY_ID: i32 = 1;
 const ABN_FULLSCREENAPP: usize = 2;
@@ -47,10 +53,11 @@ const TIMER_THEME: usize = 3;
 const TIMER_TRIM: usize = 4;
 const TIMER_SORT: usize = 5;
 const TIMER_SORT_PERIODIC: usize = 6;
+const TIMER_RESUME: usize = 7;
 const TIMER_FS_BASE: usize = 1000;
 
 const CONFIG_TOKEN: u64 = u64::MAX;
-const SORT_TOKEN_BASE: u64 = u64::MAX - 1000;
+const SORT_TOKEN: u64 = u64::MAX - 1;
 const SORT_PERIOD_MS: u32 = 6 * 3600 * 1000;
 const ICON_CACHE_BUDGET: usize = 4 << 20;
 
@@ -81,27 +88,53 @@ pub struct App {
     host: HWND,
     pub renderer: Renderer,
     pub icons: RefCell<IconCache>,
+    pub folders: FolderLoader,
+    pub everything: win::everything::SearchWorker,
     pub store: RefCell<ConfigStore>,
     pub theme: RefCell<Theme>,
     pub metrics: Cell<TileMetrics>,
-    pub grids: RefCell<Vec<Rc<Grid>>>,
+    grids: RefCell<Rc<Vec<Rc<Grid>>>>,
     pub hide_ext: Cell<bool>,
-    applied: Cell<Applied>,
     tray_icon: Cell<HICON>,
     next_token: Cell<u64>,
     taskbar_created: u32,
     last_look: RefCell<(Appearance, ThemePref)>,
     config_watch: Cell<Option<watcher::WatchId>>,
+    pending_fs: RefCell<HashSet<u64>>,
     drawer: RefCell<Option<Rc<Grid>>>,
     edge: Cell<HWND>,
+    edge_rect: Cell<Option<(i32, i32, i32, i32)>>,
+    fullscreen: Cell<bool>,
     appbar: Cell<bool>,
     peeking: Cell<bool>,
     hotkey: RefCell<String>,
+    monitor_cache: RefCell<Option<Rc<[monitors::Monitor]>>>,
+    frame_period: Cell<Option<Duration>>,
+    trim_deadline: Cell<Option<Instant>>,
     sort_cfg: RefCell<Option<crate::sort::SortCfg>>,
     sort_watches: RefCell<Vec<watcher::WatchId>>,
+    sort_watch_lost: Cell<bool>,
     sort_notified: Cell<usize>,
+    sort_task: RefCell<Option<Receiver<SortReply>>>,
+    sort_confirming: Cell<bool>,
+    sort_pending: Cell<bool>,
+    undo_count: Cell<Option<usize>>,
+    closing: Cell<bool>,
+    tray_menu_open: Cell<bool>,
     /// Tray "hide all grids" (upstream `Tray.HideAll`), not persisted.
     hidden_all: Cell<bool>,
+}
+
+enum SortReply {
+    Plan { cfg: crate::sort::SortCfg, moves: Vec<crate::sort::Move>, manual: bool },
+    Done { report: crate::sort::Report, undo_count: usize, kind: SortKind },
+}
+
+#[derive(Clone, Copy)]
+enum SortKind {
+    Automatic,
+    Manual,
+    Undo,
 }
 
 /// `true` for windows that belong to this process (host, grids, dialogs…).
@@ -181,6 +214,8 @@ pub fn run(config_path: std::path::PathBuf) -> i32 {
     };
     let store = ConfigStore::load_or_create(config_path);
     crate::util::set_log_enabled(store.cfg.general.log);
+    crate::i18n::set_language(&store.cfg.general.language);
+    crate::log!("DeskCrate {} starting (build {})", env!("CARGO_PKG_VERSION"), win::os_build());
     crate::util::log_mem("host");
     let renderer = match Renderer::new() {
         Ok(r) => r,
@@ -197,26 +232,40 @@ pub fn run(config_path: std::path::PathBuf) -> i32 {
         host,
         renderer,
         icons: RefCell::new(IconCache::new(host, WM_APP_ICON, ICON_CACHE_BUDGET)),
+        folders: FolderLoader::new(host, WM_APP_FOLDER),
+        everything: win::everything::SearchWorker::new(host),
         store: RefCell::new(store),
         theme: RefCell::new(Theme::new(true, Rgba::argb(0xFF4CC2FF), 0.18)),
         metrics: Cell::new(metrics),
-        grids: RefCell::new(Vec::new()),
+        grids: RefCell::new(Rc::new(Vec::new())),
         hide_ext: Cell::new(hide_ext),
-        applied: Cell::new(Applied::SystemBackdrop),
         tray_icon: Cell::new(HICON::default()),
         hidden_all: Cell::new(false),
         next_token: Cell::new(1),
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         last_look: RefCell::new(look),
         config_watch: Cell::new(None),
+        pending_fs: RefCell::new(HashSet::new()),
         drawer: RefCell::new(None),
         edge: Cell::new(HWND::default()),
+        edge_rect: Cell::new(None),
+        fullscreen: Cell::new(false),
         appbar: Cell::new(false),
         peeking: Cell::new(false),
         hotkey: RefCell::new(String::new()),
+        monitor_cache: RefCell::new(None),
+        frame_period: Cell::new(None),
+        trim_deadline: Cell::new(None),
         sort_cfg: RefCell::new(None),
         sort_watches: RefCell::new(Vec::new()),
+        sort_watch_lost: Cell::new(false),
         sort_notified: Cell::new(0),
+        sort_task: RefCell::new(None),
+        sort_confirming: Cell::new(false),
+        sort_pending: Cell::new(false),
+        undo_count: Cell::new(None),
+        closing: Cell::new(false),
+        tray_menu_open: Cell::new(false),
     }));
     APP.with(|a| a.set(Some(app)));
     app.start();
@@ -225,23 +274,40 @@ pub fn run(config_path: std::path::PathBuf) -> i32 {
 
 fn message_loop() -> i32 {
     let mut msg = MSG::default();
-    let mut animating = false;
+    let timer = win::frame::Timer::new();
+    let mut next_frame: Option<Instant> = None;
+    let mut armed = None;
     loop {
-        if animating {
-            // Display-paced frame clock: block until the compositor's next vsync,
-            // then step every animation. Input queued meanwhile is handled first,
-            // so gestures can interrupt an animation on the very next frame.
-            unsafe {
-                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-                MsgWaitForMultipleObjectsEx(None, 0, QS_ALLINPUT, MWMO_ALERTABLE | MWMO_INPUTAVAILABLE);
-            }
-        } else {
-            // Alertable wait: directory-watch completion routines run here.
-            unsafe {
-                MsgWaitForMultipleObjectsEx(None, u32::MAX, QS_ALLINPUT, MWMO_ALERTABLE | MWMO_INPUTAVAILABLE);
-            }
+        let delay = next_frame.map(|due| due.saturating_duration_since(Instant::now()));
+        if let Some(delay) = delay
+            && armed.is_none()
+            && !delay.is_zero()
+        {
+            armed = timer.as_ref().and_then(|timer| timer.arm(delay));
         }
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+        let timeout = match delay {
+            Some(d) if d.is_zero() => 0,
+            Some(d) if armed.is_none() => d.as_micros().div_ceil(1000).max(1) as u32,
+            _ => u32::MAX,
+        };
+        let result = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                Some(armed.as_slice()),
+                timeout,
+                QS_ALLINPUT,
+                MWMO_ALERTABLE | MWMO_INPUTAVAILABLE,
+            )
+        };
+        if result == WAIT_FAILED {
+            app().shutdown();
+            return 3;
+        }
+        let frame_due = armed.is_some() && result.0 == 0;
+        // Bound each batch so input floods cannot starve the frame clock or APCs.
+        for _ in 0..64 {
+            if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                break;
+            }
             if msg.message == WM_QUIT {
                 return msg.wParam.0 as i32;
             }
@@ -250,7 +316,22 @@ fn message_loop() -> i32 {
                 DispatchMessageW(&msg);
             }
         }
-        animating = app().frame();
+        let started = Instant::now();
+        if frame_due || next_frame.is_none_or(|due| started >= due) {
+            armed = None;
+            if app().frame() {
+                let app = app();
+                let period = app.frame_period.get().unwrap_or_else(|| {
+                    let p = win::frame::period();
+                    app.frame_period.set(Some(p));
+                    p
+                });
+                // Drop missed frames and retain the cadence during light work.
+                next_frame = Some(next_frame.map_or(started, |due| due.max(started - period / 2)) + period);
+            } else {
+                next_frame = None;
+            }
+        }
     }
 }
 
@@ -263,6 +344,22 @@ impl App {
         Ref::map(self.store.borrow(), |s| &s.cfg)
     }
 
+    pub fn monitors(&self) -> Rc<[monitors::Monitor]> {
+        if let Some(cached) = self.monitor_cache.borrow().as_ref() {
+            return cached.clone();
+        }
+        let monitors: Rc<[_]> = monitors::enumerate().into();
+        if !monitors.is_empty() {
+            *self.monitor_cache.borrow_mut() = Some(monitors.clone());
+        }
+        monitors
+    }
+
+    pub fn invalidate_monitors(&self) {
+        self.monitor_cache.borrow_mut().take();
+        self.frame_period.set(None);
+    }
+
     fn start(&self) {
         crate::util::log_mem("app");
         self.refresh_theme();
@@ -273,9 +370,7 @@ impl App {
         self.watch_config();
         self.reconcile();
         crate::util::log_mem("grids");
-        let autostart = self.cfg().general.autostart;
-        sync_autostart(autostart);
-        crate::log!("started: {} grid(s), material {:?}", self.grids.borrow().len(), self.applied.get());
+        crate::log!("started: {} grid(s)", self.grids.borrow().len());
     }
 
     fn watch_config(&self) {
@@ -284,7 +379,7 @@ impl App {
         }
         let dir = self.store.borrow().path.parent().map(|p| p.to_string_lossy().into_owned());
         if let Some(dir) = dir {
-            self.config_watch.set(watcher::watch(&dir, CONFIG_TOKEN, false));
+            self.config_watch.set(watcher::watch(&dir, CONFIG_TOKEN, Some("config.toml")));
         }
     }
 
@@ -313,7 +408,8 @@ impl App {
         if hide {
             self.end_peek();
         }
-        for g in self.grids.borrow().iter() {
+        let grids = self.grids.borrow().clone();
+        for g in grids.iter() {
             let h = g.hwnd();
             unsafe {
                 let _ = ShowWindow(h, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
@@ -345,13 +441,13 @@ impl App {
     }
 
     /// Applies the configured DWM material to a window.
-    pub fn apply_material(&self, hwnd: HWND) {
+    pub fn apply_material(&self, hwnd: HWND) -> Applied {
         let (material, corner) = {
             let c = self.cfg();
             (c.appearance.material, c.appearance.corner)
         };
         let dark = self.theme.borrow().dark;
-        self.applied.set(win::material::apply(hwnd, material, corner, dark));
+        let applied = win::material::apply(hwnd, material, corner, dark);
         // A window that was never activated has never told DWM it is "active",
         // so system backdrops stay on their solid fallback. Our WM_NCACTIVATE
         // handler always forwards TRUE; send one now (also refreshes the
@@ -359,40 +455,42 @@ impl App {
         unsafe {
             SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
         }
+        applied
     }
 
-    /// The tint layer depends on what DWM actually gave us.
-    pub fn tint_color(&self, th: &Theme) -> Rgba {
-        let tint = self.cfg().appearance.tint;
-        match self.applied.get() {
-            Applied::SystemBackdrop => th.tint,
-            Applied::AccentBlur => th.tint.with_alpha(tint.max(0.45)),
-            Applied::Solid => th.tint.with_alpha(0.94),
-        }
-    }
-
-    fn restyle_all(&self) {
+    fn restyle_all(&self, previous: Option<&Appearance>) -> bool {
+        let dark_before = self.theme.borrow().dark;
         self.refresh_theme();
-        self.metrics.set(TileMetrics::new(&self.cfg().appearance));
-        self.hide_ext.set(!self.cfg().appearance.show_extensions);
-        self.icons.borrow_mut().clear();
-        self.renderer.clear_text_cache();
-        for g in self.views() {
-            let h = g.hwnd();
-            if !h.is_invalid() {
-                self.apply_material(h);
-            }
-            g.reset_visuals();
-            // Names (extensions), hidden files and thumbnails may have changed.
-            g.reload();
+        let (item_options_changed, thumbnails_changed) = {
+            let cfg = self.cfg();
+            let look = &cfg.appearance;
+            self.metrics.set(TileMetrics::new(look));
+            self.hide_ext.set(!look.show_extensions);
+            let changed = previous.is_some_and(|prev| {
+                prev.show_extensions != look.show_extensions
+                    || prev.show_hidden != look.show_hidden
+                    || prev.thumbnails != look.thumbnails
+            });
+            (changed, previous.is_some_and(|prev| prev.thumbnails != look.thumbnails))
+        };
+        if thumbnails_changed || dark_before != self.theme.borrow().dark {
+            self.icons.borrow_mut().clear();
         }
+        if previous.is_some() {
+            self.renderer.clear_text_cache();
+        }
+        for g in self.views() {
+            g.refresh_material();
+            g.reset_visuals();
+        }
+        item_options_changed
     }
 
     // ---- grids --------------------------------------------------------------
 
     /// Desktop grids plus the drawer (if any).
     fn views(&self) -> Vec<Rc<Grid>> {
-        let mut v = self.grids.borrow().clone();
+        let mut v = self.grids.borrow().as_ref().clone();
         if let Some(d) = self.drawer.borrow().as_ref() {
             v.push(d.clone());
         }
@@ -403,53 +501,60 @@ impl App {
         self.grids.borrow().iter().find(|g| g.id == id).cloned()
     }
 
+    fn find_view(&self, token: u64) -> Option<Rc<Grid>> {
+        self.grids
+            .borrow()
+            .iter()
+            .find(|g| g.token == token)
+            .cloned()
+            .or_else(|| self.drawer.borrow().as_ref().filter(|d| d.token == token).cloned())
+    }
+
     /// Makes the window set match the configuration (start-up, hot reload, edits).
     pub fn reconcile(&self) {
         let cfg = self.cfg().clone();
-        let look = (cfg.appearance.clone(), cfg.general.theme);
-        let look_changed = *self.last_look.borrow() != look;
-        if look_changed {
-            *self.last_look.borrow_mut() = look;
-            self.restyle_all();
-        }
         crate::util::set_log_enabled(cfg.general.log);
         crate::i18n::set_language(&cfg.general.language);
+        let look = (cfg.appearance.clone(), cfg.general.theme);
+        let look_changed = *self.last_look.borrow() != look;
+        let reload_items = look_changed && {
+            let (previous, _) = self.last_look.replace(look);
+            self.restyle_all(Some(&previous))
+        };
         self.update_tray_tip();
-        sync_autostart(cfg.general.autostart);
+        sync_autostart(cfg.general.autostart, false);
         self.sync_hotkey(&cfg.general.hotkey);
         self.sync_sort(&cfg.sort);
 
         if cfg.general.mode == Mode::Drawer {
             // 100 % clean desktop: no desktop grids, one drawer on demand.
             self.end_peek();
-            for g in std::mem::take(&mut *self.grids.borrow_mut()) {
-                g.destroy_window();
+            let grids = std::mem::take(&mut *self.grids.borrow_mut());
+            for g in grids.iter() {
+                self.remove_view(g);
             }
             self.ensure_drawer(&cfg);
+            if reload_items && let Some(d) = self.drawer.borrow().clone() {
+                d.reload();
+            }
             return;
         }
         self.teardown_drawer();
 
         // Removed grids.
         let existing = self.grids.borrow().clone();
-        for g in &existing {
+        for g in existing.iter() {
             if !cfg.grids.iter().any(|c| c.id == g.id) {
-                self.grids.borrow_mut().retain(|x| x.id != g.id);
-                g.destroy_window();
+                Rc::make_mut(&mut self.grids.borrow_mut()).retain(|x| x.id != g.id);
+                self.remove_view(g);
             }
         }
         // New / changed grids.
-        let monitors = monitors::enumerate();
+        let monitors = self.monitors();
         for (index, gc) in cfg.grids.iter().enumerate() {
             match self.find_grid(&gc.id) {
-                Some(g) => self.update_grid(&g, gc, &monitors),
+                Some(g) => self.update_grid(&g, gc, index, &monitors, reload_items),
                 None => self.create_grid(gc.clone(), index, &monitors),
-            }
-        }
-        // Appearance changes can alter which items are shown.
-        if look_changed {
-            for g in self.grids.borrow().clone() {
-                g.reload();
             }
         }
     }
@@ -481,9 +586,14 @@ impl App {
         if !g.create_window(rect) {
             return;
         }
-        self.grids.borrow_mut().push(g.clone());
-        g.reload();
+        if self.hidden_all.get() {
+            unsafe {
+                let _ = ShowWindow(g.hwnd(), SW_HIDE);
+            }
+        }
+        Rc::make_mut(&mut self.grids.borrow_mut()).push(g.clone());
         self.watch_grid(&g);
+        g.reload();
         if auto {
             g.persist_rect();
         }
@@ -494,17 +604,22 @@ impl App {
     }
 
     fn watch_grid(&self, g: &Grid) {
+        if self.pending_fs.borrow_mut().remove(&g.token) {
+            unsafe {
+                let _ = KillTimer(Some(self.host), TIMER_FS_BASE + g.token as usize);
+            }
+        }
         let dir = g.st.borrow().dir.clone();
         let old = g.st.borrow_mut().watch.take();
         if let Some(w) = old {
             watcher::unwatch(w);
         }
-        let id = watcher::watch(&dir, g.token, false);
+        let id = if dir.is_empty() { None } else { watcher::watch(&dir, g.token, None) };
         g.st.borrow_mut().watch = id;
     }
 
-    fn update_grid(&self, g: &Rc<Grid>, gc: &GridCfg, mons: &[monitors::Monitor]) {
-        let (path_changed, rect_changed, title_changed, mode_changed) = {
+    fn update_grid(&self, g: &Rc<Grid>, gc: &GridCfg, index: usize, mons: &[monitors::Monitor], reload: bool) {
+        let (path_changed, rect_changed, title_changed, mode_changed, size_changed) = {
             let st = g.st.borrow();
             (
                 st.cfg.path != gc.path,
@@ -512,6 +627,7 @@ impl App {
                 st.cfg.title != gc.title,
                 st.cfg.collapse != gc.collapse
                     || (gc.collapse == crate::config::CollapseMode::Click && st.cfg.collapsed != gc.collapsed),
+                st.cfg.icon_size != gc.icon_size,
             )
         };
         {
@@ -521,19 +637,29 @@ impl App {
                 st.dir = crate::config::expand_path(&gc.path);
             }
         }
-        if g.hwnd().is_invalid() {
-            let (rect, _) = self.placement(gc, 0, mons);
-            g.create_window(rect);
+        let recreated = g.hwnd().is_invalid();
+        if path_changed || recreated {
+            self.watch_grid(g);
+        }
+        if path_changed || reload || recreated {
+            g.reload();
+        }
+        if recreated {
+            let (rect, _) = self.placement(gc, index, mons);
+            if g.create_window(rect) && self.hidden_all.get() {
+                unsafe {
+                    let _ = ShowWindow(g.hwnd(), SW_HIDE);
+                }
+            }
         } else if rect_changed && gc.rect.is_some() {
-            let (r, _) = self.placement(gc, 0, mons);
+            let (r, _) = self.placement(gc, index, mons);
             g.place(r);
         }
         if mode_changed {
             g.apply_mode();
         }
-        if path_changed {
-            g.reload();
-            self.watch_grid(g);
+        if size_changed {
+            g.reset_visuals();
         } else if title_changed {
             render::invalidate(g.hwnd());
         }
@@ -541,12 +667,13 @@ impl App {
 
     /// Re-applies stored positions (monitor plugged/unplugged, work area changed).
     fn replace_all(&self) {
-        let mons = monitors::enumerate();
+        let mons = self.monitors();
         if self.cfg().general.mode == Mode::Drawer {
             let cfg = self.cfg().clone();
             self.sync_edge(&cfg);
         }
-        for g in self.grids.borrow().clone() {
+        let grids = self.grids.borrow().clone();
+        for g in grids.iter() {
             let gc = g.st.borrow().cfg.clone();
             let h = g.hwnd();
             if h.is_invalid() || gc.rect.is_none() {
@@ -561,18 +688,28 @@ impl App {
     fn on_explorer_restart(&self) {
         crate::log!("Explorer restarted — re-attaching");
         desktop::invalidate();
+        self.invalidate_monitors();
         self.add_tray();
         if self.cfg().general.mode == Mode::Drawer {
+            self.appbar.set(false);
             let cfg = self.cfg().clone();
             self.sync_edge(&cfg);
         }
-        let mons = monitors::enumerate();
+        let mons = self.monitors();
         for (i, g) in self.grids.borrow().clone().iter().enumerate() {
             let h = g.hwnd();
             if h.is_invalid() || !unsafe { IsWindow(Some(h)).as_bool() } {
                 let gc = g.st.borrow().cfg.clone();
                 let (rect, _) = self.placement(&gc, i, &mons);
-                g.create_window(rect);
+                if g.create_window(rect) {
+                    if self.hidden_all.get() {
+                        unsafe {
+                            let _ = ShowWindow(g.hwnd(), SW_HIDE);
+                        }
+                    }
+                    self.watch_grid(g);
+                    g.reload();
+                }
             } else {
                 desktop::attach(h);
             }
@@ -591,22 +728,15 @@ impl App {
             return;
         }
         *self.sort_cfg.borrow_mut() = Some(sc.clone());
-        for w in self.sort_watches.borrow_mut().drain(..) {
-            watcher::unwatch(w);
-        }
+        self.watch_sort(sc);
         unsafe {
+            let _ = KillTimer(Some(self.host), TIMER_SORT);
             let _ = KillTimer(Some(self.host), TIMER_SORT_PERIODIC);
         }
+        self.sort_pending.set(false);
         self.sort_notified.set(0);
         if !sc.enabled || sc.rules.is_empty() {
             return;
-        }
-        for (i, dir) in sc.watch.iter().enumerate() {
-            let dir = crate::config::expand_path(dir);
-            match watcher::watch(&dir, SORT_TOKEN_BASE + i as u64, false) {
-                Some(id) => self.sort_watches.borrow_mut().push(id),
-                None => crate::log!("sort: cannot watch {dir}"),
-            }
         }
         unsafe {
             // First pass shortly after start/enable; idle-day rules need a slow re-check.
@@ -617,43 +747,133 @@ impl App {
         }
     }
 
-    fn sort_plan(&self) -> Vec<crate::sort::Move> {
-        let sc = self.cfg().sort.clone();
-        crate::sort::plan(&sc, crate::config::expand_path)
+    fn watch_sort(&self, sc: &crate::sort::SortCfg) {
+        self.sort_watch_lost.set(false);
+        for w in self.sort_watches.borrow_mut().drain(..) {
+            watcher::unwatch(w);
+        }
+        if sc.enabled && !sc.rules.is_empty() {
+            for dir in &sc.watch {
+                let dir = crate::config::expand_path(dir);
+                match watcher::watch(&dir, SORT_TOKEN, None) {
+                    Some(id) => self.sort_watches.borrow_mut().push(id),
+                    None => crate::log!("sort: cannot watch {dir}"),
+                }
+            }
+        }
     }
 
-    /// Event-driven pass (only when `[sort] enabled = true`).
-    fn auto_sort(&self) {
-        let sc = self.cfg().sort.clone();
-        if !sc.enabled {
+    fn sort_busy(&self) -> bool {
+        self.sort_confirming.get() || self.sort_task.borrow().is_some()
+    }
+
+    fn spawn_sort(&self, work: impl FnOnce() -> SortReply + Send + 'static) {
+        if self.closing.get() || self.sort_busy() {
             return;
         }
-        let plan = self.sort_plan();
-        if plan.is_empty() {
-            self.sort_notified.set(0);
+        let host = self.host.0 as usize;
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new().name("deskcrate-filing".into()).spawn(move || {
+            let _ = tx.send(work());
+            unsafe {
+                let _ = PostMessageW(Some(HWND(host as *mut _)), WM_APP_SORT, WPARAM(0), LPARAM(0));
+            }
+        }) {
+            Ok(_) => *self.sort_task.borrow_mut() = Some(rx),
+            Err(e) => crate::log!("sort worker: {e}"),
+        }
+    }
+
+    fn request_sort(&self, manual: bool) {
+        let cfg = self.cfg().sort.clone();
+        if self.closing.get() || (!manual && !cfg.enabled) || cfg.rules.is_empty() {
             return;
         }
-        if sc.dry_run {
-            if plan.len() != self.sort_notified.get() {
-                self.sort_notified.set(plan.len());
-                tray::balloon(self.host, &tr("sort.preview_title"), &tr_n("sort.preview_body", plan.len()));
+        if self.sort_busy() {
+            if !manual {
+                self.sort_pending.set(true);
             }
             return;
         }
-        let r = crate::sort::execute(&plan, &self.journal_path());
-        crate::log!("sort: moved {}, skipped {}", r.moved.len(), r.skipped.len());
-        if !r.moved.is_empty() {
-            tray::balloon(self.host, &tr("sort.auto_title"), &tr_n("sort.auto_body", r.moved.len()));
+        self.spawn_sort(move || {
+            let moves = crate::sort::plan(&cfg, crate::config::expand_path);
+            SortReply::Plan { cfg, moves, manual }
+        });
+    }
+
+    fn finish_sort(&self) {
+        let result = {
+            let mut task = self.sort_task.borrow_mut();
+            let Some(rx) = task.as_ref() else { return };
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            task.take();
+            result
+        };
+        if self.closing.get() {
+            self.destroy_windows();
+            return;
+        }
+        match result {
+            Some(SortReply::Plan { cfg, moves, manual }) if cfg == self.cfg().sort => {
+                if manual {
+                    if moves.is_empty() {
+                        tray::balloon(self.host, "DeskCrate", &tr("sort.none"));
+                    } else {
+                        self.sort_confirming.set(true);
+                        let confirmed = self.confirm_sort(&moves);
+                        self.sort_confirming.set(false);
+                        if confirmed && self.cfg().sort == cfg {
+                            self.execute_sort(moves, SortKind::Manual);
+                        }
+                    }
+                } else if moves.is_empty() {
+                    self.sort_notified.set(0);
+                } else if cfg.dry_run {
+                    if self.sort_notified.replace(moves.len()) != moves.len() {
+                        tray::balloon(self.host, &tr("sort.preview_title"), &tr_n("sort.preview_body", moves.len()));
+                    }
+                } else {
+                    self.execute_sort(moves, SortKind::Automatic);
+                }
+            }
+            Some(SortReply::Done { report, undo_count, kind }) => {
+                self.undo_count.set(Some(undo_count));
+                self.sort_notified.set(0);
+                let moved = report.moved.len();
+                let skipped = report.skipped.len();
+                crate::log!("sort: moved {moved}, skipped {skipped}");
+                match kind {
+                    SortKind::Automatic if moved > 0 => {
+                        tray::balloon(self.host, &tr("sort.auto_title"), &tr_n("sort.auto_body", moved));
+                    }
+                    SortKind::Automatic => {}
+                    SortKind::Manual | SortKind::Undo => {
+                        let (title, count, errors) = match kind {
+                            SortKind::Manual => ("sort.done_title", "sort.moved", "sort.skipped"),
+                            _ => ("sort.undo_title", "sort.undo_moved", "sort.undo_skipped"),
+                        };
+                        let mut msg = tr_n(count, moved);
+                        if skipped > 0 {
+                            msg.push_str(&tr_n(errors, skipped));
+                        }
+                        tray::balloon(self.host, &tr(title), &msg);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if self.closing.get() {
+            self.destroy_windows();
+        } else if !self.sort_busy() && self.sort_pending.replace(false) {
+            self.request_sort(false);
         }
     }
 
-    /// Tray command: preview, confirm, execute.
-    fn manual_sort(&self) {
-        let plan = self.sort_plan();
-        if plan.is_empty() {
-            tray::balloon(self.host, "DeskCrate", &tr("sort.none"));
-            return;
-        }
+    fn confirm_sort(&self, plan: &[crate::sort::Move]) -> bool {
         let mut text = format!("{}\n\n", tr("sort.confirm_head"));
         for m in plan.iter().take(20) {
             let name = m.from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -672,25 +892,19 @@ impl App {
                 MB_OKCANCEL | MB_ICONQUESTION,
             )
         };
-        if r != IDOK {
-            return;
-        }
-        let rep = crate::sort::execute(&plan, &self.journal_path());
-        self.sort_notified.set(0);
-        let mut msg = tr_n("sort.moved", rep.moved.len());
-        if !rep.skipped.is_empty() {
-            msg.push_str(&tr_n("sort.skipped", rep.skipped.len()));
-        }
-        tray::balloon(self.host, &tr("sort.done_title"), &msg);
+        r == IDOK
     }
 
-    fn undo_sort(&self) {
-        let r = crate::sort::undo_last(&self.journal_path());
-        let mut msg = tr_n("sort.undo_moved", r.moved.len());
-        if !r.skipped.is_empty() {
-            msg.push_str(&tr_n("sort.undo_skipped", r.skipped.len()));
-        }
-        tray::balloon(self.host, &tr("sort.undo_title"), &msg);
+    fn execute_sort(&self, moves: Vec<crate::sort::Move>, kind: SortKind) {
+        let journal = self.journal_path();
+        self.spawn_sort(move || {
+            let report = match kind {
+                SortKind::Undo => crate::sort::undo_last(&journal),
+                _ => crate::sort::execute(&moves, &journal),
+            };
+            let undo_count = crate::sort::last_batch_len(&journal);
+            SortReply::Done { report, undo_count, kind }
+        });
     }
 
     // ---- drawer mode ------------------------------------------------------------
@@ -743,13 +957,26 @@ impl App {
     }
 
     fn teardown_drawer(&self) {
-        if let Some(d) = self.drawer.borrow_mut().take() {
-            d.destroy_window();
+        let drawer = self.drawer.borrow_mut().take();
+        if let Some(d) = drawer {
+            self.remove_view(&d);
         }
         self.sync_edge_off();
     }
 
+    fn remove_view(&self, g: &Grid) {
+        if self.pending_fs.borrow_mut().remove(&g.token) {
+            unsafe {
+                let _ = KillTimer(Some(self.host), TIMER_FS_BASE + g.token as usize);
+            }
+        }
+        self.folders.cancel(g.token);
+        self.everything.cancel(g.token);
+        g.destroy_window();
+    }
+
     fn sync_edge_off(&self) {
+        self.edge_rect.set(None);
         let e = self.edge.replace(HWND::default());
         if !e.is_invalid() {
             unsafe {
@@ -761,16 +988,28 @@ impl App {
         }
     }
 
-    /// (Re)creates the edge strip for the current monitor layout.
+    /// Updates the edge strip when its screen coordinates change.
     fn sync_edge(&self, cfg: &Config) {
-        self.sync_edge_off();
-        let mons = monitors::enumerate();
-        let Some(m) = monitors::primary(&mons) else { return };
-        let Some(r) = edge::strip_rect(m, cfg.drawer.edge, cfg.drawer.hot_zone) else { return };
-        if let Some(h) = edge::create(hinstance(), r) {
-            self.edge.set(h);
-            edge::appbar_register(self.host, WM_APP_APPBAR);
-            self.appbar.set(true);
+        let mons = self.monitors();
+        let r = monitors::primary(&mons).and_then(|m| edge::strip_rect(m, cfg.drawer.edge, cfg.drawer.hot_zone));
+        let Some(r) = r else {
+            self.sync_edge_off();
+            return;
+        };
+        let h = self.edge.get();
+        if h.is_invalid() {
+            if let Some(h) = edge::create(hinstance(), r) {
+                self.edge_rect.set(Some(r));
+                self.edge.set(h);
+                edge::set_visible(h, !self.fullscreen.get());
+            }
+        } else if self.edge_rect.replace(Some(r)) != Some(r) {
+            unsafe {
+                let _ = SetWindowPos(h, None, r.0, r.1, r.2, r.3, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        if !self.edge.get().is_invalid() && !self.appbar.get() {
+            self.appbar.set(edge::appbar_register(self.host, WM_APP_APPBAR));
         }
     }
 
@@ -779,7 +1018,7 @@ impl App {
         let edge = cfg.drawer.edge;
         let width = cfg.drawer.width;
         drop(cfg);
-        let mons = monitors::enumerate();
+        let mons = self.monitors();
         let mut cursor = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
@@ -821,7 +1060,10 @@ impl App {
             return;
         }
         let (r, edge) = self.drawer_rect();
-        d.reload();
+        if d.st.borrow().watch.is_none() {
+            self.watch_grid(&d);
+            d.reload();
+        }
         d.reveal(r, edge, by_key);
     }
 
@@ -848,7 +1090,7 @@ impl App {
         }
         self.peeking.set(true);
         self.update_tray_tip();
-        for g in &grids {
+        for g in grids.iter() {
             unsafe {
                 let _ =
                     SetWindowPos(g.hwnd(), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -864,7 +1106,8 @@ impl App {
             return;
         }
         self.update_tray_tip();
-        for g in self.grids.borrow().clone() {
+        let grids = self.grids.borrow().clone();
+        for g in grids.iter() {
             let h = g.hwnd();
             unsafe {
                 let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -896,7 +1139,7 @@ impl App {
     /// Snap candidates for grid `id` on the monitor of `r` (screen px):
     /// (coordinate, edge) pairs per axis; edge 0 = left/top, 1 = right/bottom.
     fn snap_lines(&self, id: &str, r: &RECT) -> Option<(Vec<SnapLine>, Vec<SnapLine>, f32)> {
-        let mons = monitors::enumerate();
+        let mons = self.monitors();
         let m = monitors::for_rect(&mons, r)?;
         let s = m.scale();
         let th = (theme::SNAP_RELEASE * s) as i32;
@@ -904,7 +1147,8 @@ impl App {
         // Lines a moving LEFT/TOP edge may sit on (0) and a RIGHT/BOTTOM edge may sit on (1).
         let mut xs = vec![(m.work.left + gap, 0), (m.work.right - gap, 1)];
         let mut ys = vec![(m.work.top + gap, 0), (m.work.bottom - gap, 1)];
-        for g in self.grids.borrow().iter() {
+        let grids = self.grids.borrow().clone();
+        for g in grids.iter() {
             if g.id == id || g.hwnd().is_invalid() || !unsafe { IsWindowVisible(g.hwnd()).as_bool() } {
                 continue;
             }
@@ -1017,30 +1261,46 @@ impl App {
 
     /// Releases transient memory a few seconds after the last paint.
     pub fn schedule_idle_trim(&self) {
-        unsafe { SetTimer(Some(self.host), TIMER_TRIM, 4000, None) };
+        let deadline = Instant::now() + Duration::from_secs(4);
+        if self.trim_deadline.replace(Some(deadline)).is_none()
+            && unsafe { SetTimer(Some(self.host), TIMER_TRIM, 4000, None) } == 0
+        {
+            self.trim_deadline.set(None);
+        }
     }
 
     /// Steps every running animation once; `true` while any still needs frames.
     pub fn frame(&self) -> bool {
         let now = crate::ui::motion::now_ms();
         let mut any = false;
-        for g in self.grids.borrow().iter() {
+        let grids = self.grids.borrow().clone();
+        for g in grids.iter() {
             any |= g.frame(now);
         }
-        if let Some(d) = self.drawer.borrow().as_ref() {
+        let drawer = self.drawer.borrow().clone();
+        if let Some(d) = drawer {
             any |= d.frame(now);
         }
         any
     }
 
     fn idle_trim(&self) {
+        if let Some(deadline) = self.trim_deadline.take() {
+            let delay = deadline.saturating_duration_since(Instant::now());
+            if !delay.is_zero() {
+                let ms = delay.as_micros().div_ceil(1000).max(1) as u32;
+                if unsafe { SetTimer(Some(self.host), TIMER_TRIM, ms, None) } != 0 {
+                    self.trim_deadline.set(Some(deadline));
+                }
+                return;
+            }
+        }
         // Never tear the renderer down under the pointer: the next hover would
         // pay for rebuilding the D2D/DWrite stack and fault pages back in.
         let mut p = POINT::default();
         let busy = unsafe { GetCursorPos(&mut p).is_ok() && is_own_window(WindowFromPoint(p)) }
             || self.views().iter().any(|g| g.is_busy());
         if busy {
-            self.schedule_idle_trim();
             return;
         }
         self.icons.borrow_mut().drop_bitmaps();
@@ -1049,6 +1309,7 @@ impl App {
         }
         self.renderer.release();
 
+        self.icons.borrow().log_stats();
         crate::util::log_mem(&format!("idle icons={}KB", self.icons.borrow().bytes() / 1024));
         unsafe {
             let _ = K32EmptyWorkingSet(GetCurrentProcess());
@@ -1056,12 +1317,26 @@ impl App {
     }
 
     pub fn shutdown(&self) {
+        if self.closing.replace(true) || self.sort_busy() {
+            return;
+        }
+        self.destroy_windows();
+    }
+
+    fn destroy_windows(&self) {
         crate::log!("shutdown");
+        self.icons.borrow().log_stats();
         let grids = std::mem::take(&mut *self.grids.borrow_mut());
-        for g in grids {
-            g.destroy_window();
+        for g in grids.iter() {
+            self.remove_view(g);
         }
         self.teardown_drawer();
+        if let Some(w) = self.config_watch.take() {
+            watcher::unwatch(w);
+        }
+        for w in self.sort_watches.borrow_mut().drain(..) {
+            watcher::unwatch(w);
+        }
         hotkey::unregister(self.host, HOTKEY_ID);
         tray::remove(self.host);
         tray::destroy_icon(self.tray_icon.replace(HICON::default()));
@@ -1092,8 +1367,16 @@ impl App {
         if drawer_mode {
             items.push(Extra::item(CMD_SHOW_DRAWER, &tr("tray.open_drawer")));
         }
-        let has_rules = !self.cfg().sort.rules.is_empty();
-        let undo_n = crate::sort::last_batch_len(&self.journal_path());
+        let has_rules = !self.sort_busy() && !self.cfg().sort.rules.is_empty();
+        let undo_n = if self.sort_busy() {
+            0
+        } else {
+            self.undo_count.get().unwrap_or_else(|| {
+                let n = crate::sort::last_batch_len(&self.journal_path());
+                self.undo_count.set(Some(n));
+                n
+            })
+        };
         if has_rules || undo_n > 0 {
             items.push(Extra::Separator);
         }
@@ -1112,12 +1395,17 @@ impl App {
             Extra::item(CMD_ABOUT, &tr("tray.about")),
             Extra::item(CMD_EXIT, &tr("tray.exit")),
         ]);
-        match menu::track_plain(self.host, pt, &items) {
+        let command = menu::track_plain(self.host, pt, &items);
+        self.tray_menu_open.set(false);
+        match command {
             CMD_NEW => self.new_grid(),
             CMD_TOGGLE_ALL => self.set_hidden_all(!hidden),
             CMD_REFRESH_ALL => {
                 self.icons.borrow_mut().clear();
                 for g in self.views() {
+                    if g.st.borrow().watch.is_none() {
+                        self.watch_grid(&g);
+                    }
                     g.reload();
                 }
             }
@@ -1127,8 +1415,8 @@ impl App {
                 self.reconcile();
             }
             CMD_SHOW_DRAWER => self.show_drawer(true),
-            CMD_SORT_NOW => self.manual_sort(),
-            CMD_SORT_UNDO => self.undo_sort(),
+            CMD_SORT_NOW => self.request_sort(true),
+            CMD_SORT_UNDO => self.execute_sort(Vec::new(), SortKind::Undo),
             CMD_EDIT_CONFIG => {
                 let p = self.store.borrow().path.to_string_lossy().into_owned();
                 if !crate::shell::open_with_verb(&p, "edit") && !crate::shell::open_path(&p, None) {
@@ -1141,7 +1429,7 @@ impl App {
             }
             CMD_AUTOSTART => {
                 self.store.borrow_mut().set_value("general", "autostart", (!autostart).into());
-                sync_autostart(!autostart);
+                sync_autostart(!autostart, true);
             }
             CMD_ABOUT => {
                 let path = self.store.borrow().path.display().to_string();
@@ -1163,28 +1451,40 @@ impl App {
     fn on_fs_events(&self) {
         for ev in watcher::take_events() {
             if ev.token == CONFIG_TOKEN {
-                if ev.gone {
-                    self.config_watch.set(None);
+                if self.config_watch.get() != Some(ev.id) {
                     continue;
                 }
-                let hit = ev.overflow || ev.changes.iter().any(|(_, n)| n.eq_ignore_ascii_case("config.toml"));
-                if hit {
-                    unsafe { SetTimer(Some(self.host), TIMER_CONFIG, 250, None) };
+                if ev.gone {
+                    self.config_watch.set(None);
                 }
+                unsafe { SetTimer(Some(self.host), TIMER_CONFIG, 250, None) };
                 continue;
             }
-            if (SORT_TOKEN_BASE..CONFIG_TOKEN).contains(&ev.token) {
+            if ev.token == SORT_TOKEN {
+                if !self.sort_watches.borrow().contains(&ev.id) {
+                    continue;
+                }
+                if ev.gone {
+                    self.sort_watch_lost.set(true);
+                }
                 let settle = self.cfg().sort.settle_seconds;
                 // Debounce: run once the folder has been quiet for `settle` seconds.
                 unsafe { SetTimer(Some(self.host), TIMER_SORT, settle * 1000 + 500, None) };
                 continue;
             }
-            let grid = self.views().into_iter().find(|g| g.token == ev.token);
-            if let Some(g) = grid {
+            if let Some(g) = self.find_view(ev.token) {
+                if g.st.borrow().watch != Some(ev.id) {
+                    continue;
+                }
                 if ev.gone {
                     g.st.borrow_mut().watch = None;
                 }
-                unsafe { SetTimer(Some(self.host), TIMER_FS_BASE + ev.token as usize, 150, None) };
+                // Coalesce a burst, but still publish progress during continuous writes.
+                let first = self.pending_fs.borrow_mut().insert(ev.token);
+                let id = TIMER_FS_BASE + ev.token as usize;
+                if first && unsafe { SetTimer(Some(self.host), id, 150, None) } == 0 {
+                    self.on_timer(id);
+                }
             }
         }
     }
@@ -1195,6 +1495,9 @@ impl App {
         }
         match id {
             TIMER_CONFIG => {
+                if self.config_watch.get().is_none() {
+                    self.watch_config();
+                }
                 let r = self.store.borrow_mut().reload_if_changed();
                 match r {
                     Ok(true) => {
@@ -1214,23 +1517,43 @@ impl App {
             }
             TIMER_DISPLAY => self.replace_all(),
             TIMER_THEME => {
-                self.restyle_all();
+                self.restyle_all(None);
                 self.add_tray();
             }
             TIMER_TRIM => self.idle_trim(),
-            TIMER_SORT => self.auto_sort(),
+            TIMER_SORT => {
+                if self.sort_watch_lost.get() {
+                    let cfg = self.cfg().sort.clone();
+                    self.watch_sort(&cfg);
+                }
+                self.request_sort(false);
+            }
             TIMER_SORT_PERIODIC => {
-                self.auto_sort();
+                self.request_sort(false);
                 unsafe { SetTimer(Some(self.host), TIMER_SORT_PERIODIC, SORT_PERIOD_MS, None) };
+            }
+            TIMER_RESUME => {
+                self.replace_all();
+                self.watch_config();
+                self.on_timer(TIMER_CONFIG);
+                let cfg = self.cfg().sort.clone();
+                self.watch_sort(&cfg);
+                if cfg.enabled && !cfg.rules.is_empty() {
+                    unsafe { SetTimer(Some(self.host), TIMER_SORT, cfg.settle_seconds * 1000 + 500, None) };
+                }
+                for g in self.views() {
+                    self.watch_grid(&g);
+                    g.reload();
+                }
             }
             t if t >= TIMER_FS_BASE => {
                 let token = (t - TIMER_FS_BASE) as u64;
-                let grid = self.views().into_iter().find(|g| g.token == token);
-                if let Some(g) = grid {
-                    g.reload();
-                    if g.st.borrow().watch.is_none() && g.st.borrow().error.is_none() {
+                self.pending_fs.borrow_mut().remove(&token);
+                if let Some(g) = self.find_view(token) {
+                    if g.st.borrow().watch.is_none() {
                         self.watch_grid(&g);
                     }
+                    g.reload();
                 }
             }
             _ => {}
@@ -1238,7 +1561,7 @@ impl App {
     }
 
     fn handle(&self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        if let Some(r) = menu::handle_menu_msg(msg, wp, lp) {
+        if let Some(r) = menu::handle_menu_msg(hwnd, msg, wp, lp) {
             return Some(r);
         }
         if msg == self.taskbar_created && msg != 0 {
@@ -1249,8 +1572,10 @@ impl App {
             WM_APP_TRAY => {
                 let event = loword(lp.0 as usize) as u32;
                 // Upstream: left click temporarily raises the grids; right click opens the menu.
-                if event == WM_CONTEXTMENU || event == WM_USER {
-                    self.tray_menu();
+                if event == WM_CONTEXTMENU || event == WM_RBUTTONUP {
+                    if !self.tray_menu_open.replace(true) {
+                        self.tray_menu();
+                    }
                 } else if event == NIN_SELECT || event == NIN_KEYSELECT || event == WM_LBUTTONUP {
                     if self.cfg().general.mode == Mode::Drawer {
                         self.toggle_drawer();
@@ -1275,6 +1600,18 @@ impl App {
                 self.on_fs_events();
                 Some(LRESULT(0))
             }
+            WM_APP_FOLDER => {
+                for reply in self.folders.drain() {
+                    if let Some(g) = self.find_view(reply.token) {
+                        g.apply_reload(reply.revision, reply.result);
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_APP_SORT => {
+                self.finish_sort();
+                Some(LRESULT(0))
+            }
             WM_HOTKEY => {
                 if self.cfg().general.mode == Mode::Drawer {
                     self.toggle_drawer();
@@ -1285,7 +1622,9 @@ impl App {
             }
             WM_APP_APPBAR => {
                 if wp.0 == ABN_FULLSCREENAPP {
-                    edge::set_visible(self.edge.get(), lp.0 == 0);
+                    let fullscreen = lp.0 != 0;
+                    self.fullscreen.set(fullscreen);
+                    edge::set_visible(self.edge.get(), !fullscreen);
                 }
                 Some(LRESULT(0))
             }
@@ -1294,11 +1633,13 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_DISPLAYCHANGE => {
+                self.invalidate_monitors();
                 unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, 300, None) };
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE => {
                 if wp.0 == SPI_SETWORKAREA.0 as usize {
+                    self.invalidate_monitors();
                     unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, 300, None) };
                 }
                 if lp.0 != 0 {
@@ -1309,26 +1650,33 @@ impl App {
                 }
                 Some(LRESULT(0))
             }
+            WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize => {
+                self.invalidate_monitors();
+                unsafe { SetTimer(Some(hwnd), TIMER_RESUME, 300, None) };
+                Some(LRESULT(1))
+            }
             WM_DWMCOLORIZATIONCOLORCHANGED => {
                 unsafe { SetTimer(Some(hwnd), TIMER_THEME, 200, None) };
                 Some(LRESULT(0))
             }
             WM_COPYDATA => {
+                if lp.0 == 0 {
+                    return Some(LRESULT(0));
+                }
                 let cds = unsafe { &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT) };
-                if cds.dwData & win::everything::REPLY_TAG_MASK == win::everything::REPLY_TAG {
-                    let bytes = if cds.lpData.is_null() {
-                        &[][..]
-                    } else {
-                        unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) }
-                    };
-                    let token = ((cds.dwData >> 12) & 0xFFF) as u64;
-                    let qid = (cds.dwData & 0xFFF) as u32;
-                    if let Some((total, hits)) = win::everything::parse_reply(bytes)
-                        && let Some(g) = self.views().into_iter().find(|g| g.token & 0xFFF == token)
-                    {
-                        g.on_hits(qid, total, hits);
+                if cds.dwData != 1 || cds.cbData != 0 {
+                    let len = cds.cbData as usize;
+                    if cds.lpData.is_null() || len == 0 || len > win::everything::MAX_REPLY_BYTES {
+                        return Some(LRESULT(0));
                     }
-                    return Some(LRESULT(1));
+                    let bytes = unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), len) };
+                    if let Some(reply) = self.everything.take_reply(HWND(wp.0 as *mut _), cds.dwData, bytes) {
+                        if let Some(g) = self.find_view(reply.token) {
+                            g.on_hits(reply.revision, reply.total, reply.hits);
+                        }
+                        return Some(LRESULT(1));
+                    }
+                    return Some(LRESULT(0));
                 }
                 if self.cfg().general.mode == Mode::Drawer {
                     self.show_drawer(true);
@@ -1382,17 +1730,41 @@ fn pick_folder(owner: HWND) -> Option<String> {
     }
 }
 
-fn autostart_registered() -> bool {
+fn autostart_command() -> Option<String> {
     let mut size = 0u32;
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok() }
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, Some(&mut size)).ok().ok()?
+    };
+    if size == 0 || size > 65_536 {
+        return None;
+    }
+    let mut value = vec![0u16; (size as usize).div_ceil(2)];
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+    }
+    Some(crate::util::from_wide(&value))
 }
 
 /// The only registry write DeskCrate ever makes — and only when enabled.
-fn sync_autostart(enabled: bool) {
-    let registered = autostart_registered();
-    if enabled && !registered {
-        let Ok(exe) = std::env::current_exe() else { return };
-        let cmd = wide(&format!("\"{}\"", exe.display()));
+fn sync_autostart(enabled: bool, explicit: bool) {
+    let existing = autostart_command();
+    if !enabled && existing.is_none() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let command = format!("\"{}\"", exe.display());
+    if enabled && (existing.is_none() || (explicit && existing.as_deref() != Some(&command))) {
+        let cmd = wide(&command);
         unsafe {
             let _ = RegSetKeyValueW(
                 HKEY_CURRENT_USER,
@@ -1403,7 +1775,7 @@ fn sync_autostart(enabled: bool) {
                 (cmd.len() * 2) as u32,
             );
         }
-    } else if !enabled && registered {
+    } else if !enabled && existing.as_ref().is_some_and(|v| explicit || v.eq_ignore_ascii_case(&command)) {
         unsafe {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
         }

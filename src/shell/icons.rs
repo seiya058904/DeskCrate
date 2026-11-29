@@ -1,21 +1,24 @@
 //! Native shell icons with a bounded LRU cache.
 //!
 //! Extraction runs on one STA worker thread (slow shell extensions never block
-//! the UI). The worker blocks on a channel, so it costs no CPU when idle.
+//! the UI). The worker waits on its bounded queue when idle.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_PROPERTIES, ID2D1Bitmap, ID2D1RenderTarget};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HGDIOBJ,
-    ReleaseDC,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    GetDIBits, GetObjectW, HDC, HGDIOBJ,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, IBindCtx};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize, IBindCtx,
+};
 use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
@@ -27,12 +30,17 @@ pub enum IconKey {
     /// Shared by every file with this (lower-case) extension.
     Ext(String),
     /// Per-file icon (exe, lnk, custom folders…).
-    Path(String),
+    Path(String, (u64, u64)),
     /// Plain folder.
     Folder,
     /// Per-file thumbnail (images, videos, documents with a thumbnail handler).
-    Thumb(String),
+    Thumb(String, (u64, u64)),
 }
+
+const MAX_THUMB_TYPES: usize = 512;
+const MAX_PENDING: usize = 128;
+const MAX_ENTRIES: usize = 1024;
+const FAILURE_RETRY: Duration = Duration::from_secs(5);
 
 /// Media types upstream always previews (`IconHelper.IsMediaFile`).
 const MEDIA: &[&str] = &[
@@ -58,7 +66,11 @@ pub fn has_thumbnail(ext: &str) -> bool {
             return *v;
         }
         let v = thumbnail_handler_registered(ext);
-        m.borrow_mut().insert(ext.to_owned(), v);
+        let mut cache = m.borrow_mut();
+        if cache.len() >= MAX_THUMB_TYPES {
+            cache.clear();
+        }
+        cache.insert(ext.to_owned(), v);
         v
     })
 }
@@ -81,6 +93,7 @@ struct Request {
     key: IconKey,
     px: u32,
     path: String,
+    epoch: u64,
 }
 
 struct Reply {
@@ -91,7 +104,10 @@ struct Reply {
 
 enum Slot {
     Pending,
-    Failed,
+    Failed {
+        at: Instant,
+        used: u64,
+    },
     /// Premultiplied pixels are the source of truth; the device bitmap is
     /// rebuilt whenever the (idle-released) render target is recreated.
     Ready {
@@ -103,80 +119,128 @@ enum Slot {
     },
 }
 
+#[derive(Default)]
+struct Queue {
+    requests: VecDeque<Request>,
+    replies: Vec<Reply>,
+    epoch: u64,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Stats {
+    bitmap_hits: u64,
+    pixel_hits: u64,
+    pending_hits: u64,
+    negative_hits: u64,
+    misses: u64,
+    ready: u64,
+    failed: u64,
+    evictions: u64,
+    queue_drops: u64,
+}
+
 pub struct IconCache {
     map: HashMap<(IconKey, u32), Slot>,
     bytes: usize,
     budget: usize,
     clock: u64,
-    tx: Sender<Request>,
-    rx: Receiver<Reply>,
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+    stats: Stats,
 }
 
 impl IconCache {
     /// Starts the worker. `notify` receives `msg` whenever replies are ready.
     pub fn new(notify: HWND, msg: u32, budget_bytes: usize) -> Self {
-        let (tx, worker_rx) = channel::<Request>();
-        let (worker_tx, rx) = channel::<Reply>();
+        let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let worker_queue = Arc::clone(&queue);
         let notify = notify.0 as isize;
         std::thread::Builder::new()
             .name("icons".into())
             .stack_size(256 * 1024)
-            .spawn(move || worker(worker_rx, worker_tx, notify, msg))
+            .spawn(move || worker(worker_queue, notify, msg))
             .expect("spawn icon worker");
-        IconCache { map: HashMap::new(), bytes: 0, budget: budget_bytes, clock: 0, tx, rx }
+        IconCache { map: HashMap::new(), bytes: 0, budget: budget_bytes, clock: 0, queue, stats: Stats::default() }
     }
 
     /// Returns the bitmap if cached; otherwise queues extraction and returns `None`.
     pub fn get(
         &mut self,
-        key: &IconKey,
+        key: IconKey,
         px: u32,
-        sample_path: &str,
+        sample_path: impl FnOnce() -> String,
         rt: &ID2D1RenderTarget,
         generation: u64,
     ) -> Option<ID2D1Bitmap> {
         self.clock += 1;
-        let k = (key.clone(), px);
+        let k = (key, px);
         match self.map.get_mut(&k) {
             Some(Slot::Ready { pixels, w, h, bmp, used }) => {
                 *used = self.clock;
-                match bmp {
-                    Some((g, b)) if *g == generation => Some(b.clone()),
+                return match bmp {
+                    Some((g, b)) if *g == generation => {
+                        self.stats.bitmap_hits += 1;
+                        Some(b.clone())
+                    }
                     _ => {
+                        self.stats.pixel_hits += 1;
                         let b = create_bitmap(rt, *w, *h, pixels)?;
                         *bmp = Some((generation, b.clone()));
                         Some(b)
                     }
-                }
+                };
             }
-            Some(_) => None,
-            None => {
-                self.map.insert(k, Slot::Pending);
-                let _ = self.tx.send(Request { key: key.clone(), px, path: sample_path.to_owned() });
-                None
+            Some(Slot::Pending) => {
+                self.stats.pending_hits += 1;
+                return None;
             }
+            Some(Slot::Failed { at, used }) if at.elapsed() < FAILURE_RETRY => {
+                *used = self.clock;
+                self.stats.negative_hits += 1;
+                return None;
+            }
+            _ => {}
         }
+        let path = sample_path();
+        self.stats.misses += 1;
+        let (lock, wake) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        if q.requests.len() == MAX_PENDING
+            && let Some(stale) = q.requests.pop_front()
+        {
+            self.map.remove(&(stale.key, stale.px));
+            self.stats.queue_drops += 1;
+        }
+        let epoch = q.epoch;
+        q.requests.push_back(Request { key: k.0.clone(), px, path, epoch });
+        self.map.insert(k, Slot::Pending);
+        wake.notify_one();
+        None
     }
 
     /// Stores finished extractions. Returns `true` if any arrived.
     pub fn drain(&mut self) -> bool {
-        let mut any = false;
-        while let Ok(reply) = self.rx.try_recv() {
-            any = true;
+        let replies = std::mem::take(&mut self.queue.0.lock().unwrap().replies);
+        let any = !replies.is_empty();
+        for reply in replies {
             let k = (reply.key, reply.px);
             let slot = match reply.image {
                 Some((w, h, pixels)) => {
+                    self.stats.ready += 1;
                     self.bytes += pixels.len();
                     Slot::Ready { pixels, w, h, bmp: None, used: self.clock }
                 }
-                None => Slot::Failed,
+                None => {
+                    self.stats.failed += 1;
+                    Slot::Failed { at: Instant::now(), used: self.clock }
+                }
             };
             if let Some(Slot::Ready { pixels, .. }) = self.map.insert(k, slot) {
                 self.bytes -= pixels.len();
             }
         }
-        if self.bytes > self.budget {
-            self.evict(self.budget * 3 / 4);
+        if self.bytes > self.budget || self.map.len() > MAX_ENTRIES {
+            self.evict();
         }
         any
     }
@@ -190,34 +254,64 @@ impl IconCache {
         }
     }
 
-    fn evict(&mut self, target: usize) {
+    fn evict(&mut self) {
+        let target = if self.bytes > self.budget { self.budget * 3 / 4 } else { self.budget };
         let mut ready: Vec<(u64, (IconKey, u32))> = self
             .map
             .iter()
             .filter_map(|(k, s)| match s {
-                Slot::Ready { used, .. } => Some((*used, k.clone())),
+                Slot::Ready { used, .. } | Slot::Failed { used, .. } => Some((*used, k.clone())),
                 _ => None,
             })
             .collect();
         ready.sort_by_key(|(u, _)| *u);
         for (_, k) in ready {
-            if self.bytes <= target {
+            if self.bytes <= target && self.map.len() <= MAX_ENTRIES {
                 break;
             }
             if let Some(Slot::Ready { pixels, .. }) = self.map.remove(&k) {
                 self.bytes -= pixels.len();
             }
+            self.stats.evictions += 1;
         }
     }
 
     /// Drops every cached bitmap (e.g. on DPI/theme change, collapse, or idle trim).
     pub fn clear(&mut self) {
-        self.map.retain(|_, s| matches!(s, Slot::Pending));
+        let mut q = self.queue.0.lock().unwrap();
+        q.epoch += 1;
+        q.requests.clear();
+        q.replies.clear();
+        self.map.clear();
         self.bytes = 0;
     }
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    pub fn log_stats(&self) {
+        let s = &self.stats;
+        crate::log!(
+            "icons bitmap={} pixels={} pending={} negative={} misses={} ready={} failed={} evictions={} queue_drops={}",
+            s.bitmap_hits,
+            s.pixel_hits,
+            s.pending_hits,
+            s.negative_hits,
+            s.misses,
+            s.ready,
+            s.failed,
+            s.evictions,
+            s.queue_drops,
+        );
+    }
+}
+
+impl Drop for IconCache {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.queue;
+        lock.lock().unwrap().closed = true;
+        wake.notify_one();
     }
 }
 
@@ -230,31 +324,54 @@ fn create_bitmap(rt: &ID2D1RenderTarget, w: u32, h: u32, px: &[u8]) -> Option<ID
     unsafe { rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as *const _), w * 4, &props).ok() }
 }
 
-fn worker(rx: Receiver<Request>, tx: Sender<Reply>, notify: isize, msg: u32) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    }
-    while let Ok(req) = rx.recv() {
-        let flags = if matches!(req.key, IconKey::Thumb(_)) { SIIGBF_RESIZETOFIT } else { SIIGBF_ICONONLY };
-        let image = extract(&req.path, req.px, flags).or_else(|| {
-            // No thumbnail (corrupt file, missing codec): fall back to the type icon.
-            (flags != SIIGBF_ICONONLY).then(|| extract(&req.path, req.px, SIIGBF_ICONONLY)).flatten()
-        });
-        if tx.send(Reply { key: req.key, px: req.px, image }).is_err() {
-            break;
+fn worker(queue: Arc<(Mutex<Queue>, Condvar)>, notify: isize, msg: u32) {
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok() };
+    let dc = unsafe { CreateCompatibleDC(None) };
+    let (lock, wake) = &*queue;
+    loop {
+        let req = {
+            let mut q = wake.wait_while(lock.lock().unwrap(), |q| q.requests.is_empty() && !q.closed).unwrap();
+            if q.closed {
+                break;
+            }
+            q.requests.pop_front().unwrap()
+        };
+        let image = if com && !dc.is_invalid() {
+            extract(dc, &req.path, req.px, matches!(req.key, IconKey::Thumb(..)))
+        } else {
+            None
+        };
+        let mut q = lock.lock().unwrap();
+        if req.epoch != q.epoch || q.closed {
+            continue;
         }
-        unsafe {
-            let _ = PostMessageW(Some(HWND(notify as *mut _)), msg, WPARAM(0), LPARAM(0));
+        let needs_wake = q.replies.is_empty();
+        q.replies.push(Reply { key: req.key, px: req.px, image });
+        if needs_wake {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(notify as *mut _)), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    unsafe {
+        if !dc.is_invalid() {
+            let _ = DeleteDC(dc);
+        }
+        if com {
+            CoUninitialize();
         }
     }
 }
 
 /// Extracts the icon of `path` at `px` pixels as premultiplied, top-down BGRA.
-fn extract(path: &str, px: u32, flags: SIIGBF) -> Option<(u32, u32, Vec<u8>)> {
+fn extract(dc: HDC, path: &str, px: u32, thumbnail: bool) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None::<&IBindCtx>).ok()?;
         let factory: IShellItemImageFactory = item.cast().ok()?;
-        let hbm = factory.GetImage(SIZE { cx: px as i32, cy: px as i32 }, flags).ok()?;
+        let size = SIZE { cx: px as i32, cy: px as i32 };
+        let get = |flags: SIIGBF| factory.GetImage(size, flags).ok();
+        let preview = thumbnail.then(|| get(SIIGBF_RESIZETOFIT)).flatten();
+        let hbm = preview.or_else(|| get(SIIGBF_ICONONLY))?;
         let mut bm = BITMAP::default();
         let got = GetObjectW(HGDIOBJ(hbm.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
         let result = (|| {
@@ -262,6 +379,11 @@ fn extract(path: &str, px: u32, flags: SIIGBF) -> Option<(u32, u32, Vec<u8>)> {
                 return None;
             }
             let (w, h) = (bm.bmWidth as u32, bm.bmHeight.unsigned_abs());
+            let max_dimension = px.max(128).saturating_mul(2);
+            if w > max_dimension || h > max_dimension {
+                return None;
+            }
+            let len = w.checked_mul(h)?.checked_mul(4)? as usize;
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -274,11 +396,9 @@ fn extract(path: &str, px: u32, flags: SIIGBF) -> Option<(u32, u32, Vec<u8>)> {
                 },
                 ..Default::default()
             };
-            let mut buf = vec![0u8; (w * h * 4) as usize];
-            let hdc = GetDC(None);
-            let lines = GetDIBits(hdc, hbm, 0, h, Some(buf.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
-            ReleaseDC(None, hdc);
-            if lines == 0 {
+            let mut buf = vec![0u8; len];
+            let lines = GetDIBits(dc, hbm, 0, h, Some(buf.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
+            if lines != h as i32 {
                 return None;
             }
             fix_alpha(&mut buf);

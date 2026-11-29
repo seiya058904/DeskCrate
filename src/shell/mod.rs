@@ -45,7 +45,11 @@ pub fn expand_env(s: &str) -> String {
     }
     let src = wide(s);
     let mut buf = vec![0u16; 1024];
-    let n = unsafe { ExpandEnvironmentStringsW(PCWSTR(src.as_ptr()), Some(&mut buf)) } as usize;
+    let mut n = unsafe { ExpandEnvironmentStringsW(PCWSTR(src.as_ptr()), Some(&mut buf)) } as usize;
+    if n > buf.len() && n <= 32_768 {
+        buf.resize(n, 0);
+        n = unsafe { ExpandEnvironmentStringsW(PCWSTR(src.as_ptr()), Some(&mut buf)) } as usize;
+    }
     if n == 0 || n > buf.len() {
         return s.to_owned();
     }
@@ -79,7 +83,7 @@ pub fn folder_of(path: &str) -> Option<IShellFolder> {
 }
 
 /// Folder-relative PIDLs for `names` (all inside `folder`).
-pub fn child_pidls(folder: &IShellFolder, owner: HWND, names: &[String]) -> Vec<Pidl> {
+pub fn child_pidls(folder: &IShellFolder, owner: HWND, names: &[String]) -> Option<Vec<Pidl>> {
     let mut out = Vec::with_capacity(names.len());
     for n in names {
         let w = wide(n);
@@ -87,11 +91,12 @@ pub fn child_pidls(folder: &IShellFolder, owner: HWND, names: &[String]) -> Vec<
         let ok = unsafe {
             folder.ParseDisplayName(owner, None::<&IBindCtx>, PCWSTR(w.as_ptr()), None, &mut p, std::ptr::null_mut())
         };
-        if ok.is_ok() && !p.is_null() {
-            out.push(Pidl(p));
+        if ok.is_err() || p.is_null() {
+            return None;
         }
+        out.push(Pidl(p));
     }
-    out
+    Some(out)
 }
 
 pub fn join(dir: &str, name: &str) -> String {
@@ -144,6 +149,6 @@ pub fn rename(owner: HWND, path: &str, new_name: &str) -> bool {
         if op.RenameItem(&item, &HSTRING::from(new_name), None).is_err() {
             return false;
         }
-        op.PerformOperations().is_ok() && !op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false)
+        op.PerformOperations().is_ok() && op.GetAnyOperationsAborted().is_ok_and(|b| !b.as_bool())
     }
 }
