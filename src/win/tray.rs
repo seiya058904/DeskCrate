@@ -94,11 +94,11 @@ fn sd_segment(px: f32, py: f32, x0: f32, x1: f32, y: f32) -> f32 {
     ((px - cx).powi(2) + (py - y).powi(2)).sqrt()
 }
 
-/// Straight-alpha BGRA pixels of the crate glyph.
+/// Premultiplied BGRA pixels of the crate glyph.
 pub fn glyph_pixels(size: i32, light_glyph: bool) -> Vec<u8> {
     let s = size as f32;
     let stroke = (s / 12.0).max(1.25);
-    let (cr, cg, cb) = if light_glyph { (255u8, 255u8, 255u8) } else { (28u8, 28u8, 28u8) };
+    let (cr, cg, cb) = if light_glyph { (255u32, 255u32, 255u32) } else { (28u32, 28u32, 28u32) };
     let mut px = vec![0u8; (size * size * 4) as usize];
     let c = s / 2.0;
     let half = s * 0.40;
@@ -114,18 +114,27 @@ pub fn glyph_pixels(size: i32, light_glyph: bool) -> Vec<u8> {
             let d_handle = sd_segment(fx, fy, c - s * 0.12, c + s * 0.12, c + s * 0.14) - stroke / 2.0;
             let d = d_box.min(d_lid).min(d_handle);
             let a = (0.5 - d).clamp(0.0, 1.0);
+            let alpha = (a * 255.0).round() as u32;
+            if alpha == 0 {
+                continue;
+            }
             let i = ((y * size + x) * 4) as usize;
-            px[i] = cb;
-            px[i + 1] = cg;
-            px[i + 2] = cr;
-            px[i + 3] = (a * 255.0).round() as u8;
+            px[i] = ((cb * alpha + 127) / 255) as u8;
+            px[i + 1] = ((cg * alpha + 127) / 255) as u8;
+            px[i + 2] = ((cr * alpha + 127) / 255) as u8;
+            px[i + 3] = alpha as u8;
         }
     }
     px
 }
 
 pub fn make_icon(size: i32, light_glyph: bool) -> Option<HICON> {
+    if size <= 0 {
+        return None;
+    }
     let pixels = glyph_pixels(size, light_glyph);
+    let mask_stride = (size as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0u8; mask_stride * size as usize];
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -141,8 +150,16 @@ pub fn make_icon(size: i32, light_glyph: bool) -> Option<HICON> {
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            return None;
+        }
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
-        let mask = CreateBitmap(size, size, 1, 1, None);
+        let mask = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr().cast()));
+        if mask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(color.0));
+            return None;
+        }
         let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
         let icon = CreateIconIndirect(&info).ok();
         let _ = DeleteObject(HGDIOBJ(color.0));
@@ -155,6 +172,31 @@ pub fn destroy_icon(icon: HICON) {
     if !icon.is_invalid() {
         unsafe {
             let _ = DestroyIcon(icon);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_glyph_pixels_are_premultiplied() {
+        for light in [false, true] {
+            let px = glyph_pixels(32, light);
+            assert_eq!(px.len(), 32 * 32 * 4);
+            let mut any_opaque = false;
+            let mut any_transparent = false;
+            for p in px.as_chunks::<4>().0 {
+                assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3], "non-premultiplied pixel {p:?}");
+                if p[3] == 255 {
+                    any_opaque = true;
+                } else if p[3] == 0 {
+                    assert_eq!(p, &[0, 0, 0, 0]);
+                    any_transparent = true;
+                }
+            }
+            assert!(any_opaque && any_transparent);
         }
     }
 }

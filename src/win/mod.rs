@@ -12,15 +12,7 @@ pub mod watcher;
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowRect};
-
-use crate::util::from_wide;
-
-pub fn class_name(hwnd: HWND) -> String {
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    from_wide(&buf[..n.min(buf.len())])
-}
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 pub fn window_rect(hwnd: HWND) -> RECT {
     let mut r = RECT::default();
@@ -63,18 +55,22 @@ const CF_UNICODETEXT: u32 = 13;
 pub fn clipboard_text() -> Option<String> {
     use windows::Win32::Foundation::{HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     unsafe {
         OpenClipboard(None).ok()?;
         let result = (|| {
             let h: HANDLE = GetClipboardData(CF_UNICODETEXT).ok()?;
             let g = HGLOBAL(h.0);
+            let max_units = (GlobalSize(g) / 2).min(32_768);
+            if max_units == 0 {
+                return None;
+            }
             let p = GlobalLock(g) as *const u16;
             if p.is_null() {
                 return None;
             }
             let mut n = 0usize;
-            while *p.add(n) != 0 && n < 32768 {
+            while n < max_units && *p.add(n) != 0 {
                 n += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
@@ -87,7 +83,7 @@ pub fn clipboard_text() -> Option<String> {
 }
 
 pub fn clipboard_set_text(s: &str) {
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
     if s.is_empty() {
@@ -104,7 +100,11 @@ pub fn clipboard_set_text(s: &str) {
             if !p.is_null() {
                 std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
                 let _ = GlobalUnlock(g);
-                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(g.0)));
+                if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(g.0))).is_err() {
+                    let _ = GlobalFree(Some(g));
+                }
+            } else {
+                let _ = GlobalFree(Some(g));
             }
         }
         let _ = CloseClipboard();

@@ -8,7 +8,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW,
     MonitorFromPoint, MonitorFromRect,
@@ -38,15 +38,34 @@ impl Monitor {
 fn device_paths() -> HashMap<String, String> {
     let mut map = HashMap::new();
     unsafe {
-        let (mut np, mut nm) = (0u32, 0u32);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
-            return map;
+        let mut paths = Vec::new();
+        let mut modes = Vec::new();
+        let mut np = 0u32;
+        let mut ok = false;
+        for _ in 0..3 {
+            let mut nm = 0u32;
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
+                return map;
+            }
+            paths.resize(np as usize, DISPLAYCONFIG_PATH_INFO::default());
+            modes.resize(nm as usize, DISPLAYCONFIG_MODE_INFO::default());
+            match QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut np,
+                paths.as_mut_ptr(),
+                &mut nm,
+                modes.as_mut_ptr(),
+                None,
+            ) {
+                err if err.is_ok() => {
+                    ok = true;
+                    break;
+                }
+                err if err == ERROR_INSUFFICIENT_BUFFER => continue,
+                _ => return map,
+            }
         }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None)
-            .is_err()
-        {
+        if !ok {
             return map;
         }
         for p in paths.iter().take(np as usize) {

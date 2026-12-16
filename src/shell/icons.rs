@@ -25,10 +25,38 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{HSTRING, Interface};
 
+/// Inline lowercase extension key (zero heap allocation for common extensions).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SmallExt {
+    Inline { len: u8, bytes: [u8; 15] },
+    Heap(Box<str>),
+}
+
+impl SmallExt {
+    pub fn from_raw(raw: &str) -> Self {
+        if raw.is_ascii() && raw.len() <= 15 {
+            let mut bytes = [0u8; 15];
+            for (dst, &b) in bytes.iter_mut().zip(raw.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            SmallExt::Inline { len: raw.len() as u8, bytes }
+        } else {
+            SmallExt::Heap(raw.to_lowercase().into_boxed_str())
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            SmallExt::Inline { len, bytes } => std::str::from_utf8(&bytes[..*len as usize]).unwrap_or(""),
+            SmallExt::Heap(s) => s,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IconKey {
     /// Shared by every file with this (lower-case) extension.
-    Ext(String),
+    Ext(SmallExt),
     /// Per-file icon (exe, lnk, custom folders…).
     Path(String, (u64, u64)),
     /// Plain folder.
@@ -49,34 +77,37 @@ const MEDIA: &[&str] = &[
 ];
 
 thread_local! {
-    static THUMB_EXT: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    static THUMB_EXT: RefCell<HashMap<SmallExt, bool>> = RefCell::new(HashMap::new());
 }
 
-/// `true` when files of `ext` get a shell thumbnail: media, or any type with a
-/// registered `IThumbnailProvider` (PDF, PSD, Office…), like upstream does.
+/// `true` when files of `ext` (raw, any case) get a shell thumbnail: media, or
+/// any type with a registered `IThumbnailProvider` (PDF, PSD, Office…).
 pub fn has_thumbnail(ext: &str) -> bool {
     if ext.is_empty() {
         return false;
     }
-    if MEDIA.contains(&ext) {
+    let key = SmallExt::from_raw(ext);
+    if MEDIA.contains(&key.as_str()) {
         return true;
     }
     THUMB_EXT.with(|m| {
-        if let Some(v) = m.borrow().get(ext) {
+        if let Some(v) = m.borrow().get(&key) {
             return *v;
         }
-        let v = thumbnail_handler_registered(ext);
+        let v = thumbnail_handler_registered(key.as_str());
         let mut cache = m.borrow_mut();
         if cache.len() >= MAX_THUMB_TYPES {
             cache.clear();
         }
-        cache.insert(ext.to_owned(), v);
+        cache.insert(key, v);
         v
     })
 }
 
 fn thumbnail_handler_registered(ext: &str) -> bool {
-    use windows::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegOpenKeyExW};
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CLASSES_ROOT, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenKeyExW,
+    };
     const IID: &str = r"ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}";
     let exists = |sub: String| unsafe {
         let mut k = HKEY::default();
@@ -86,7 +117,31 @@ fn thumbnail_handler_registered(ext: &str) -> bool {
         }
         ok
     };
-    exists(format!(r".{ext}\{IID}")) || exists(format!(r"SystemFileAssociations\.{ext}\{IID}"))
+    if exists(format!(r".{ext}\{IID}")) || exists(format!(r"SystemFileAssociations\.{ext}\{IID}")) {
+        return true;
+    }
+    // Many apps (PDF viewers, Office, PSD handlers) register IThumbnailProvider under their ProgID.
+    let mut buf = [0u16; 128];
+    let mut size = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            &HSTRING::from(format!(".{ext}")),
+            None,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .is_ok()
+    };
+    if ok {
+        let progid = crate::util::from_wide(&buf);
+        if !progid.is_empty() && exists(format!(r"{progid}\{IID}")) {
+            return true;
+        }
+    }
+    false
 }
 
 struct Request {
@@ -334,7 +389,8 @@ fn worker(queue: Arc<(Mutex<Queue>, Condvar)>, notify: isize, msg: u32) {
             if q.closed {
                 break;
             }
-            q.requests.pop_front().unwrap()
+            // Prioritize the most recently requested (currently visible) tiles first.
+            q.requests.pop_back().unwrap()
         };
         let image = if com && !dc.is_invalid() {
             extract(dc, &req.path, req.px, matches!(req.key, IconKey::Thumb(..)))

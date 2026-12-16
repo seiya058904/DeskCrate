@@ -13,15 +13,14 @@
 use std::cell::Cell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GW_HWNDNEXT, GW_HWNDPREV, GWL_STYLE, GWLP_HWNDPARENT, GetParent, GetShellWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowThreadProcessId, HWND_BOTTOM, IsWindow, IsWindowVisible,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_MINIMIZE,
+    EnumWindows, FindWindowExW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetClassNameW,
+    GetParent, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowThreadProcessId, HWND_BOTTOM,
+    IsWindow, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT, WS_MINIMIZE,
 };
 use windows::core::{BOOL, w};
-
-use super::class_name;
 
 thread_local! {
     static DEFVIEW: Cell<isize> = const { Cell::new(0) };
@@ -35,15 +34,35 @@ fn pid_of(hwnd: HWND) -> u32 {
     pid
 }
 
+fn class_eq(hwnd: HWND, expected: &str) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    let slice = &buf[..n.min(buf.len())];
+    slice.len() == expected.len() && slice.iter().zip(expected.bytes()).all(|(&w, b)| w == u16::from(b))
+}
+
+fn class_is_any(hwnd: HWND, names: &[&str]) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    let slice = &buf[..n.min(buf.len())];
+    names
+        .iter()
+        .any(|name| slice.len() == name.len() && slice.iter().zip(name.bytes()).all(|(&w, b)| w == u16::from(b)))
+}
+
 /// `Progman`/`WorkerW` belonging to the shell process.
 fn is_desktop_host(hwnd: HWND) -> bool {
-    let class = class_name(hwnd);
-    if class != "Progman" && class != "WorkerW" {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    let slice = &buf[..n.min(buf.len())];
+    let eq = |s: &str| slice.len() == s.len() && slice.iter().zip(s.bytes()).all(|(&w, b)| w == u16::from(b));
+    let is_progman = eq("Progman");
+    if !is_progman && !eq("WorkerW") {
         return false;
     }
     let shell = unsafe { GetShellWindow() };
     if shell.is_invalid() {
-        return class == "Progman";
+        return is_progman;
     }
     hwnd == shell || pid_of(hwnd) == pid_of(shell)
 }
@@ -54,8 +73,7 @@ fn is_shell_desktop_window(hwnd: HWND) -> bool {
         if cur.is_invalid() {
             return false;
         }
-        let class = class_name(cur);
-        if class == "SHELLDLL_DefView" || class == "SysListView32" {
+        if class_is_any(cur, &["SHELLDLL_DefView", "SysListView32"]) {
             cur = unsafe { GetParent(cur).unwrap_or_default() };
             continue;
         }
@@ -66,7 +84,7 @@ fn is_shell_desktop_window(hwnd: HWND) -> bool {
 
 fn verified_defview(dv: HWND) -> bool {
     let alive = unsafe { IsWindow(Some(dv)).as_bool() };
-    alive && class_name(dv) == "SHELLDLL_DefView" && unsafe { GetParent(dv) }.map(is_desktop_host).unwrap_or(false)
+    alive && class_eq(dv, "SHELLDLL_DefView") && unsafe { GetParent(dv) }.map(is_desktop_host).unwrap_or(false)
 }
 
 /// Explorer's desktop icon view. Never forces WorkerW creation (that races
@@ -129,6 +147,10 @@ fn classify(hwnd: HWND, own_pid: u32) -> Kind {
             || is_cloaked(hwnd)
             || (GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_MINIMIZE.0) != 0
         {
+            return Kind::Ignored;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)) == (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) {
             return Kind::Ignored;
         }
     }
@@ -194,27 +216,45 @@ pub fn rebed(hwnd: HWND) {
     }
 }
 
+fn visible_rect(hwnd: HWND) -> RECT {
+    let mut r = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+    };
+    if ok { r } else { super::window_rect(hwnd) }
+}
+
 fn intersects(a: &RECT, b: &RECT) -> bool {
-    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    a.left < a.right
+        && a.top < a.bottom
+        && b.left < b.right
+        && b.top < b.bottom
+        && a.left < b.right
+        && b.left < a.right
+        && a.top < b.bottom
+        && b.top < a.bottom
 }
 
 /// `true` when a visible foreign window above `hwnd` overlaps it (taskbar excluded).
 pub fn covered_by_foreign(hwnd: HWND) -> bool {
     let own = std::process::id();
-    let me = super::window_rect(hwnd);
+    let me = visible_rect(hwnd);
     let mut cur = unsafe { GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default() };
     for _ in 0..MAX_WALK {
         if cur.is_invalid() {
             return false;
         }
-        if classify(cur, own) == Kind::Foreign {
-            let class = class_name(cur);
-            if class != "Shell_TrayWnd"
-                && class != "Shell_SecondaryTrayWnd"
-                && intersects(&me, &super::window_rect(cur))
-            {
-                return true;
-            }
+        if classify(cur, own) == Kind::Foreign
+            && !class_is_any(cur, &["Shell_TrayWnd", "Shell_SecondaryTrayWnd"])
+            && intersects(&me, &visible_rect(cur))
+        {
+            return true;
         }
         cur = unsafe { GetWindow(cur, GW_HWNDPREV).unwrap_or_default() };
     }

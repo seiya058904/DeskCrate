@@ -22,6 +22,8 @@ use crate::util::{from_wide, wide};
 
 /// Same value as SEE_MASK_UNICODE (not exported by windows-rs).
 const CMIC_MASK_UNICODE: u32 = 0x4000;
+const CMIC_MASK_SHIFT_DOWN: u32 = 0x1000_0000;
+const CMIC_MASK_CONTROL_DOWN: u32 = 0x4000_0000;
 const ID_FIRST: u32 = 1;
 const ID_LAST: u32 = 0x6FFF;
 /// Our own command ids start here (never overlap the shell range).
@@ -144,10 +146,19 @@ fn verb_of(cm: &IContextMenu, offset: u32) -> String {
 }
 
 fn invoke(cm: &IContextMenu, owner: HWND, verb_a: PCSTR, verb_w: PCWSTR, pt: Option<POINT>, dir: &str) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
     let dirw = wide(dir);
     let mut mask = CMIC_MASK_UNICODE;
     if pt.is_some() {
         mask |= CMIC_MASK_PTINVOKE;
+    }
+    unsafe {
+        if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+            mask |= CMIC_MASK_SHIFT_DOWN;
+        }
+        if GetKeyState(VK_CONTROL.0 as i32) < 0 {
+            mask |= CMIC_MASK_CONTROL_DOWN;
+        }
     }
     let info = CMINVOKECOMMANDINFOEX {
         cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,

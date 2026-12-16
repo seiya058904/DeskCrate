@@ -11,7 +11,8 @@ use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, ILFree, IShellFolder, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC,
-    SHELLEXECUTEINFOW, SHGetDesktopFolder, SHGetKnownFolderPath, SHParseDisplayName, ShellExecuteExW,
+    SHELLEXECUTEINFOW, SHGetDesktopFolder, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, SHParseDisplayName,
+    ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, HSTRING, PCWSTR};
@@ -100,7 +101,13 @@ pub fn child_pidls(folder: &IShellFolder, owner: HWND, names: &[String]) -> Opti
 }
 
 pub fn join(dir: &str, name: &str) -> String {
-    if dir.ends_with('\\') { format!("{dir}{name}") } else { format!("{dir}\\{name}") }
+    if dir.ends_with(['\\', '/']) { format!("{dir}{name}") } else { format!("{dir}\\{name}") }
+}
+
+/// Opens Explorer with `path` selected (safe for spaces, commas and Unicode).
+pub fn reveal_in_explorer(path: &str) -> bool {
+    let Some(pidl) = parse_pidl(path) else { return false };
+    unsafe { SHOpenFolderAndSelectItems(pidl.0, None, 0).is_ok() }
 }
 
 /// Opens a file/folder with its default verb (same as double-click in Explorer).

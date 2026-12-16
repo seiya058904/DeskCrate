@@ -120,6 +120,7 @@ fn ext_of(name: &str) -> String {
 }
 
 /// First matching rule for a candidate (all given criteria must hold).
+#[cfg(test)]
 pub fn rule_for<'a>(c: &Candidate, cfg: &'a SortCfg, now: u64, settle: u64) -> Option<&'a Rule> {
     if c.hidden_or_system || is_transient(&c.name) || (c.is_dir && !cfg.include_folders) {
         return None;
@@ -137,15 +138,31 @@ pub fn rule_for<'a>(c: &Candidate, cfg: &'a SortCfg, now: u64, settle: u64) -> O
     })
 }
 
+fn rule_matches(c: &Candidate, ext: &str, lower: &str, now: u64, rule: &Rule, lower_kw: &[String]) -> bool {
+    (rule.extensions.is_empty() || (!c.is_dir && rule.extensions.iter().any(|e| e == ext)))
+        && (lower_kw.is_empty() || lower_kw.iter().any(|k| lower.contains(k.as_str())))
+        && (rule.idle_days == 0 || now.saturating_sub(c.modified) >= rule.idle_days as u64 * 86_400)
+}
+
 /// `name`, or `name (2).ext`, `name (3).ext`… — the first that does not exist.
+#[cfg(test)]
 pub fn unique_dest(dir: &Path, name: &str, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    unique_dest_for(dir, name, false, exists)
+}
+
+/// Like [`unique_dest`], but preserves dots inside directory names (`v1.2` -> `v1.2 (2)`).
+pub fn unique_dest_for(dir: &Path, name: &str, is_dir: bool, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let first = dir.join(name);
     if !exists(&first) {
         return Some(first);
     }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
-        _ => (name.to_owned(), String::new()),
+    let (stem, ext) = if is_dir {
+        (name, "")
+    } else {
+        match name.rsplit_once('.') {
+            Some((s, _)) if !s.is_empty() => (s, &name[s.len()..]),
+            _ => (name, ""),
+        }
     };
     (2..1000).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !exists(p))
 }
@@ -169,19 +186,24 @@ fn normalize_dir(path: &Path) -> PathBuf {
 pub fn plan(cfg: &SortCfg, expand: impl Fn(&str) -> String) -> Vec<Move> {
     let now = now_unix();
     let settle = cfg.settle_seconds as u64;
-    let targets: Vec<_> = cfg
+    let compiled: Vec<_> = cfg
         .rules
         .iter()
         .filter(|rule| rule.is_meaningful())
-        .filter_map(|rule| {
-            let target = PathBuf::from(expand(&rule.target));
-            if target.as_os_str().is_empty() {
-                return None;
-            }
-            let target = std::path::absolute(target).ok()?;
-            let normalized = normalize_dir(&target);
-            let target_key = path_key(&normalized);
-            Some((rule, target, target_key))
+        .map(|rule| {
+            let lower_kw: Vec<String> = rule.keywords.iter().map(|k| k.to_lowercase()).collect();
+            let target = {
+                let raw = PathBuf::from(expand(&rule.target));
+                if raw.as_os_str().is_empty() {
+                    None
+                } else {
+                    std::path::absolute(raw).ok().map(|abs| {
+                        let key = path_key(&normalize_dir(&abs));
+                        (abs, key)
+                    })
+                }
+            };
+            (rule, lower_kw, target)
         })
         .collect();
     let mut moves = Vec::new();
@@ -214,10 +236,21 @@ pub fn plan(cfg: &SortCfg, expand: impl Fn(&str) -> String) -> Vec<Move> {
                 .map(|d| d.as_secs())
                 .unwrap_or(now);
             let c = Candidate { name, is_dir: meta.is_dir(), modified, hidden_or_system: attrs & 0x6 != 0 };
-            let Some(rule) = rule_for(&c, cfg, now, settle) else { continue };
-            let Some((_, target, target_key)) = targets.iter().find(|(key, _, _)| std::ptr::eq(*key, rule)) else {
+            if c.hidden_or_system
+                || is_transient(&c.name)
+                || (c.is_dir && !cfg.include_folders)
+                || now.saturating_sub(c.modified) < settle
+            {
+                continue;
+            }
+            let ext = ext_of(&c.name);
+            let lower = c.name.to_lowercase();
+            let Some((rule, _, target)) =
+                compiled.iter().find(|(rule, lower_kw, _)| rule_matches(&c, &ext, &lower, now, rule, lower_kw))
+            else {
                 continue;
             };
+            let Some((target, target_key)) = target.as_ref() else { continue };
             if &dir_key == target_key
                 || (c.is_dir && {
                     let from_key = path_key(&real_dir.join(&c.name));
@@ -228,7 +261,7 @@ pub fn plan(cfg: &SortCfg, expand: impl Fn(&str) -> String) -> Vec<Move> {
                 continue;
             }
             let key = |p: &Path| format!("{target_key}\\{}", p.file_name().unwrap().to_string_lossy().to_lowercase());
-            let dest = unique_dest(target, &c.name, |p| claimed.contains(&key(p)) || p.exists());
+            let dest = unique_dest_for(target, &c.name, c.is_dir, |p| claimed.contains(&key(p)) || p.exists());
             if let Some(to) = dest {
                 claimed.insert(key(&to));
                 moves.push(Move { rule: rule.name.clone(), from: entry.path(), to, source: Some((&meta).into()) });
@@ -355,7 +388,7 @@ fn execute_with(moves: &[Move], journal: &Path, move_file: impl Fn(&Path, &Path)
             continue;
         }
         if m.to.exists() {
-            report.skipped.push((m.from.clone(), "目标已存在".into()));
+            report.skipped.push((m.from.clone(), "Target already exists".into()));
             continue;
         }
         if let Some(parent) = m.to.parent()
@@ -532,19 +565,29 @@ fn write_journal(journal: &Path, batches: &[Batch], tmp: &Path, mut f: std::fs::
     result
 }
 
+fn create_journal_tmp(journal: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = journal.with_extension(format!("log.{}-{seq}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Moves the most recent batch back. Files whose original name is taken again
 /// come back under a unique name; nothing is ever overwritten.
 pub fn undo_last(journal: &Path) -> Report {
     let mut batches = read_journal(journal);
     let mut report = Report::default();
     let Some(index) = batches.iter().rposition(|b| b.undoable() != 0) else { return report };
-    let tmp = journal.with_extension(format!("log.{}.tmp", std::process::id()));
-    let staged = std::fs::OpenOptions::new()
-        .write(true)
-        .open(journal)
-        .and_then(|_| std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp));
-    let staged = match staged {
-        Ok(f) => f,
+    let staged = std::fs::OpenOptions::new().write(true).open(journal).and_then(|_| create_journal_tmp(journal));
+    let (tmp, staged) = match staged {
+        Ok(pair) => pair,
         Err(e) => {
             crate::log!("undo journal {}: {e}", journal.display());
             report.skipped.extend(batches[index].moves.iter().map(|m| (m.to.clone(), e.to_string())));
@@ -564,8 +607,8 @@ pub fn undo_last(journal: &Path) -> Report {
         }
         let dir = from.parent().map(Path::to_path_buf).unwrap_or_default();
         let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(back) = unique_dest(&dir, &name, |p| p.exists()) else {
-            report.skipped.push((to.clone(), "无法找到可用的原名".into()));
+        let Some(back) = unique_dest_for(&dir, &name, to.is_dir(), |p| p.exists()) else {
+            report.skipped.push((to.clone(), "Could not find an available destination name".into()));
             remaining.push(m);
             continue;
         };
@@ -670,10 +713,14 @@ mod tests {
 
     #[test]
     fn unique_names_never_collide() {
-        let taken = ["C:\\d\\a.txt", "C:\\d\\a (2).txt"];
+        let taken = ["C:\\d\\a.txt", "C:\\d\\a (2).txt", "C:\\d\\proj.v1"];
         let exists = |p: &Path| taken.iter().any(|t| Path::new(t) == p);
         assert_eq!(unique_dest(Path::new("C:\\d"), "a.txt", exists).unwrap(), PathBuf::from("C:\\d\\a (3).txt"));
         assert_eq!(unique_dest(Path::new("C:\\d"), "b", exists).unwrap(), PathBuf::from("C:\\d\\b"));
+        assert_eq!(
+            unique_dest_for(Path::new("C:\\d"), "proj.v1", true, exists).unwrap(),
+            PathBuf::from("C:\\d\\proj.v1 (2)")
+        );
     }
 
     #[test]

@@ -105,6 +105,62 @@ impl TextInput {
         }
     }
 
+    fn prev_word_pos(&self) -> usize {
+        let mut i = self.caret;
+        while i > 0 && self.chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        if i == 0 {
+            return 0;
+        }
+        let word = is_word_char(self.chars[i - 1]);
+        while i > 0 && !self.chars[i - 1].is_whitespace() && is_word_char(self.chars[i - 1]) == word {
+            i -= 1;
+        }
+        i
+    }
+
+    fn next_word_pos(&self) -> usize {
+        let n = self.chars.len();
+        let mut i = self.caret;
+        if i < n && !self.chars[i].is_whitespace() {
+            let word = is_word_char(self.chars[i]);
+            while i < n && !self.chars[i].is_whitespace() && is_word_char(self.chars[i]) == word {
+                i += 1;
+            }
+        }
+        while i < n && self.chars[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    pub fn word_left(&mut self, extend: bool) {
+        let pos = self.prev_word_pos();
+        self.move_to(pos, extend);
+    }
+
+    pub fn word_right(&mut self, extend: bool) {
+        let pos = self.next_word_pos();
+        self.move_to(pos, extend);
+    }
+
+    pub fn backspace_word(&mut self) {
+        if !self.delete_selection() && self.caret > 0 {
+            let pos = self.prev_word_pos();
+            self.chars.drain(pos..self.caret);
+            self.caret = pos;
+            self.anchor = pos;
+        }
+    }
+
+    pub fn delete_word(&mut self) {
+        if !self.delete_selection() && self.caret < self.len() {
+            let pos = self.next_word_pos();
+            self.chars.drain(self.caret..pos);
+        }
+    }
+
     pub fn selected_text(&self) -> String {
         let (a, b) = self.selection();
         self.chars[a..b].iter().collect()
@@ -128,13 +184,36 @@ impl TextInput {
     }
 }
 
-/// Characters Windows forbids in file names.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    if stem.len() == 3 {
+        return stem.eq_ignore_ascii_case("CON")
+            || stem.eq_ignore_ascii_case("PRN")
+            || stem.eq_ignore_ascii_case("AUX")
+            || stem.eq_ignore_ascii_case("NUL");
+    }
+    if stem.len() == 4 {
+        let b = stem.as_bytes();
+        let prefix = &stem[..3];
+        if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")) && (b'1'..=b'9').contains(&b[3]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Characters and reserved device names Windows forbids in file names.
 pub fn valid_file_name(s: &str) -> bool {
     let t = s.trim();
     !t.is_empty()
         && t != "."
         && t != ".."
         && !t.ends_with('.')
+        && !is_reserved_device_name(t)
         && !s.chars().any(|c| "\\/:*?\"<>|".contains(c) || (c as u32) < 32)
 }
 
@@ -160,10 +239,35 @@ mod tests {
     }
 
     #[test]
+    fn word_navigation_and_deletion() {
+        let mut t = TextInput::new("hello world-foo bar");
+        t.word_left(false);
+        assert_eq!(t.caret, 16);
+        t.word_left(true);
+        assert_eq!(t.selected_text(), "foo ");
+        t.backspace_word();
+        assert_eq!(t.text(), "hello world-bar");
+        t.move_to(0, false);
+        t.word_right(false);
+        assert_eq!(t.caret, 6);
+        t.delete_word();
+        assert_eq!(t.text(), "hello -bar");
+        t.move_to(t.len(), false);
+        t.backspace_word();
+        assert_eq!(t.text(), "hello -");
+    }
+
+    #[test]
     fn file_names() {
         assert!(valid_file_name("新建 文档.txt"));
+        assert!(valid_file_name("COM0.txt"));
+        assert!(valid_file_name("console.txt"));
         assert!(!valid_file_name("a:b"));
         assert!(!valid_file_name("  "));
         assert!(!valid_file_name("name."));
+        assert!(!valid_file_name("CON"));
+        assert!(!valid_file_name("nul.txt"));
+        assert!(!valid_file_name("Com1.log"));
+        assert!(!valid_file_name("lpt9 .doc"));
     }
 }

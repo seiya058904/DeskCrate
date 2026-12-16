@@ -3,7 +3,7 @@
 //! window can be re-created (e.g. after an Explorer crash).
 
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -100,7 +100,7 @@ pub struct App {
     taskbar_created: u32,
     last_look: RefCell<(Appearance, ThemePref)>,
     config_watch: Cell<Option<watcher::WatchId>>,
-    pending_fs: RefCell<HashSet<u64>>,
+    pending_fs: RefCell<HashMap<u64, watcher::Changes>>,
     drawer: RefCell<Option<Rc<Grid>>>,
     edge: Cell<HWND>,
     edge_rect: Cell<Option<(i32, i32, i32, i32)>>,
@@ -110,6 +110,7 @@ pub struct App {
     hotkey: RefCell<String>,
     monitor_cache: RefCell<Option<Rc<[monitors::Monitor]>>>,
     frame_period: Cell<Option<Duration>>,
+    animating: Cell<bool>,
     trim_deadline: Cell<Option<Instant>>,
     sort_cfg: RefCell<Option<crate::sort::SortCfg>>,
     sort_watches: RefCell<Vec<watcher::WatchId>>,
@@ -245,7 +246,7 @@ pub fn run(config_path: std::path::PathBuf) -> i32 {
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         last_look: RefCell::new(look),
         config_watch: Cell::new(None),
-        pending_fs: RefCell::new(HashSet::new()),
+        pending_fs: RefCell::new(HashMap::new()),
         drawer: RefCell::new(None),
         edge: Cell::new(HWND::default()),
         edge_rect: Cell::new(None),
@@ -255,6 +256,7 @@ pub fn run(config_path: std::path::PathBuf) -> i32 {
         hotkey: RefCell::new(String::new()),
         monitor_cache: RefCell::new(None),
         frame_period: Cell::new(None),
+        animating: Cell::new(false),
         trim_deadline: Cell::new(None),
         sort_cfg: RefCell::new(None),
         sort_watches: RefCell::new(Vec::new()),
@@ -317,17 +319,18 @@ fn message_loop() -> i32 {
             }
         }
         let started = Instant::now();
-        if frame_due || next_frame.is_none_or(|due| started >= due) {
+        let should_step = frame_due
+            || (next_frame.is_none() && app().take_frame_request())
+            || next_frame.is_some_and(|due| started >= due);
+        if should_step {
             armed = None;
-            if app().frame() {
-                let app = app();
-                let period = app.frame_period.get().unwrap_or_else(|| {
-                    let p = win::frame::period();
-                    app.frame_period.set(Some(p));
-                    p
-                });
+            let app = app();
+            app.animating.set(false);
+            if app.frame() || app.animating.get() {
+                let period = app.frame_period_dur();
                 // Drop missed frames and retain the cadence during light work.
-                next_frame = Some(next_frame.map_or(started, |due| due.max(started - period / 2)) + period);
+                let floor = started.checked_sub(period / 2).unwrap_or(started);
+                next_frame = Some(next_frame.map_or(started, |due| due.max(floor)) + period);
             } else {
                 next_frame = None;
             }
@@ -342,6 +345,26 @@ impl App {
 
     pub fn cfg(&self) -> Ref<'_, Config> {
         Ref::map(self.store.borrow(), |s| &s.cfg)
+    }
+
+    pub fn request_frame(&self) {
+        self.animating.set(true);
+    }
+
+    fn take_frame_request(&self) -> bool {
+        self.animating.replace(false)
+    }
+
+    fn frame_period_dur(&self) -> Duration {
+        self.frame_period.get().unwrap_or_else(|| {
+            let p = win::frame::period();
+            self.frame_period.set(Some(p));
+            p
+        })
+    }
+
+    pub fn frame_period_ms(&self) -> f64 {
+        self.frame_period_dur().as_secs_f64() * 1000.0
     }
 
     pub fn monitors(&self) -> Rc<[monitors::Monitor]> {
@@ -604,7 +627,7 @@ impl App {
     }
 
     fn watch_grid(&self, g: &Grid) {
-        if self.pending_fs.borrow_mut().remove(&g.token) {
+        if self.pending_fs.borrow_mut().remove(&g.token).is_some() {
             unsafe {
                 let _ = KillTimer(Some(self.host), TIMER_FS_BASE + g.token as usize);
             }
@@ -689,11 +712,15 @@ impl App {
         crate::log!("Explorer restarted — re-attaching");
         desktop::invalidate();
         self.invalidate_monitors();
+        if self.peeking.replace(false) {
+            // Re-attached grids return to the desktop layer; keep tray state consistent.
+        }
         self.add_tray();
         if self.cfg().general.mode == Mode::Drawer {
             self.appbar.set(false);
             let cfg = self.cfg().clone();
             self.sync_edge(&cfg);
+            edge::set_visible(self.edge.get(), !self.fullscreen.get());
         }
         let mons = self.monitors();
         for (i, g) in self.grids.borrow().clone().iter().enumerate() {
@@ -965,7 +992,7 @@ impl App {
     }
 
     fn remove_view(&self, g: &Grid) {
-        if self.pending_fs.borrow_mut().remove(&g.token) {
+        if self.pending_fs.borrow_mut().remove(&g.token).is_some() {
             unsafe {
                 let _ = KillTimer(Some(self.host), TIMER_FS_BASE + g.token as usize);
             }
@@ -1083,6 +1110,9 @@ impl App {
         if self.peeking.get() {
             self.end_peek();
             return;
+        }
+        if self.hidden_all.get() {
+            self.set_hidden_all(false);
         }
         let grids = self.grids.borrow().clone();
         if grids.is_empty() {
@@ -1425,7 +1455,9 @@ impl App {
             }
             CMD_OPEN_CONFIG_DIR => {
                 let p = self.store.borrow().path.to_string_lossy().into_owned();
-                let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{p}")).spawn();
+                if !crate::shell::reveal_in_explorer(&p) {
+                    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{p}")).spawn();
+                }
             }
             CMD_AUTOSTART => {
                 self.store.borrow_mut().set_value("general", "autostart", (!autostart).into());
@@ -1479,10 +1511,22 @@ impl App {
                 if ev.gone {
                     g.st.borrow_mut().watch = None;
                 }
-                // Coalesce a burst, but still publish progress during continuous writes.
-                let first = self.pending_fs.borrow_mut().insert(ev.token);
+                // Coalesce rapid bursts while keeping single-change responsiveness crisp.
+                let first = {
+                    let mut pending = self.pending_fs.borrow_mut();
+                    match pending.get_mut(&ev.token) {
+                        Some(existing) => {
+                            existing.merge(ev.changes);
+                            false
+                        }
+                        None => {
+                            pending.insert(ev.token, ev.changes);
+                            true
+                        }
+                    }
+                };
                 let id = TIMER_FS_BASE + ev.token as usize;
-                if first && unsafe { SetTimer(Some(self.host), id, 150, None) } == 0 {
+                if first && unsafe { SetTimer(Some(self.host), id, 80, None) } == 0 {
                     self.on_timer(id);
                 }
             }
@@ -1548,12 +1592,12 @@ impl App {
             }
             t if t >= TIMER_FS_BASE => {
                 let token = (t - TIMER_FS_BASE) as u64;
-                self.pending_fs.borrow_mut().remove(&token);
+                let changes = self.pending_fs.borrow_mut().remove(&token).unwrap_or(watcher::Changes::Full);
                 if let Some(g) = self.find_view(token) {
                     if g.st.borrow().watch.is_none() {
                         self.watch_grid(&g);
                     }
-                    g.reload();
+                    g.reload_changes(changes);
                 }
             }
             _ => {}
@@ -1580,9 +1624,6 @@ impl App {
                     if self.cfg().general.mode == Mode::Drawer {
                         self.toggle_drawer();
                     } else {
-                        if self.hidden_all.get() {
-                            self.set_hidden_all(false);
-                        }
                         self.toggle_peek();
                     }
                 }
@@ -1591,7 +1632,7 @@ impl App {
             WM_APP_ICON => {
                 if self.icons.borrow_mut().drain() {
                     for g in self.views() {
-                        render::invalidate(g.hwnd());
+                        g.on_icons_ready();
                     }
                 }
                 Some(LRESULT(0))

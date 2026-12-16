@@ -212,8 +212,12 @@ impl IDropTarget_Impl for GridDropTarget_Impl {
             unsafe { *effect = DROPEFFECT_NONE };
             return Ok(());
         };
-        // Make sure we target what is under the cursor right now.
+        // Preserve the allowed-effects mask: `retarget` runs `DragOver`, which
+        // narrows `*effect` to a single preview bit and would otherwise strip
+        // choices from the shell's right-drag menu or modifier switches.
+        let allowed = unsafe { *effect };
         self.retarget(keys, pt, effect, false);
+        let preview = unsafe { *effect };
         let (target, helper) = {
             let mut st = self.st.borrow_mut();
             let t = st.target.take();
@@ -225,11 +229,14 @@ impl IDropTarget_Impl for GridDropTarget_Impl {
             && let Some(d) = data.as_ref()
         {
             unsafe {
-                let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, *effect);
+                let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, preview);
             }
         }
-        if let (Some(t), Some(d)) = (target, data.as_ref()) {
+        if preview != DROPEFFECT_NONE
+            && let (Some(t), Some(d)) = (target, data.as_ref())
+        {
             unsafe {
+                *effect = allowed;
                 if t.Drop(d, keys, *pt, effect).is_err() {
                     *effect = DROPEFFECT_NONE;
                 }

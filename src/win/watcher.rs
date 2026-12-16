@@ -18,12 +18,44 @@ use windows::Win32::System::IO::{CancelIoEx, OVERLAPPED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
 
-#[derive(Debug, Clone, Copy)]
+/// Incremental set of changed top-level filenames, or a full-rescan fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changes {
+    Full,
+    Delta(Vec<String>),
+}
+
+pub const MAX_DELTA_NAMES: usize = 64;
+
+impl Changes {
+    pub fn merge(&mut self, other: Changes) {
+        match (self, other) {
+            (Changes::Full, _) => {}
+            (slot @ Changes::Delta(_), Changes::Full) => *slot = Changes::Full,
+            (slot @ Changes::Delta(_), Changes::Delta(names)) => {
+                if let Changes::Delta(dst) = slot {
+                    for name in names {
+                        if !dst.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+                            if dst.len() >= MAX_DELTA_NAMES {
+                                *slot = Changes::Full;
+                                return;
+                            }
+                            dst.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Event {
     pub id: WatchId,
     pub token: u64,
     /// The watch died (directory removed / unreachable).
     pub gone: bool,
+    pub changes: Changes,
 }
 
 struct Watch {
@@ -55,7 +87,13 @@ fn push(ev: Event) {
     let first = EVENTS.with(|e| {
         let mut pending = e.borrow_mut();
         let first = pending.is_empty();
-        pending.entry(ev.id).and_modify(|old| old.gone |= ev.gone).or_insert(ev);
+        pending
+            .entry(ev.id)
+            .and_modify(|old| {
+                old.gone |= ev.gone;
+                old.changes.merge(ev.changes.clone());
+            })
+            .or_insert(ev);
         first
     });
     let (hwnd, msg) = NOTIFY.with(Cell::get);
@@ -71,7 +109,7 @@ fn push(ev: Event) {
 pub struct WatchId(usize);
 
 /// `file` filters the directory signal to an ASCII filename (config reload).
-/// Folder consumers only need an invalidation, so they skip the records entirely.
+/// Folder watches parse up to `MAX_DELTA_NAMES` changed filenames for incremental patching.
 pub fn watch(path: &str, token: u64, file: Option<&str>) -> Option<WatchId> {
     let handle = unsafe {
         CreateFileW(
@@ -159,15 +197,22 @@ unsafe extern "system" fn completion(err: u32, bytes: u32, ov: *mut OVERLAPPED) 
             return None;
         }
         let overflow = err == ERROR_NOTIFY_ENUM_DIR.0 || bytes == 0;
-        let hit = overflow || w.file.as_ref().is_none_or(|name| contains_name(&w.buf, bytes as usize, name));
+        let (hit, changes) = match w.file.as_ref() {
+            Some(name) => (overflow || contains_name(&w.buf, bytes as usize, name), Changes::Full),
+            None => {
+                let changes = if overflow { Changes::Full } else { parse_changes(&w.buf, bytes as usize) };
+                (true, changes)
+            }
+        };
         let gone = (err != 0 && err != ERROR_NOTIFY_ENUM_DIR.0) || !issue(w);
+        let changes = if gone { Changes::Full } else { changes };
         let token = w.token;
         if gone && let Some(w) = map.remove(&id.0) {
             unsafe {
                 let _ = CloseHandle(w.handle);
             }
         }
-        (hit || gone).then_some(Event { id, token, gone })
+        (hit || gone).then_some(Event { id, token, gone, changes })
     });
     if let Some(ev) = event {
         push(ev);
@@ -197,4 +242,95 @@ fn contains_name(buf: &[u32], len: usize, name: &[u8]) -> bool {
         off += next;
     }
     true
+}
+
+fn parse_changes(buf: &[u32], len: usize) -> Changes {
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len.min(buf.len() * 4)) };
+    parse_changes_bytes(bytes)
+}
+
+fn parse_changes_bytes(bytes: &[u8]) -> Changes {
+    if bytes.is_empty() {
+        return Changes::Full;
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut off = 0usize;
+    let mut units: Vec<u16> = Vec::new();
+    while off + 12 <= bytes.len() {
+        let rd = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let next = rd(off) as usize;
+        let name_len = rd(off + 8) as usize;
+        if !name_len.is_multiple_of(2) || name_len == 0 {
+            return Changes::Full;
+        }
+        let start = off + 12;
+        let Some(utf16) = bytes.get(start..start + name_len) else { return Changes::Full };
+        units.clear();
+        units.extend(utf16.as_chunks::<2>().0.iter().map(|&[lo, hi]| u16::from_le_bytes([lo, hi])));
+        let Ok(name) = String::from_utf16(&units) else { return Changes::Full };
+        if name.is_empty() || name.contains(['\\', '/', '\0']) {
+            return Changes::Full;
+        }
+        if !names.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+            if names.len() >= MAX_DELTA_NAMES {
+                return Changes::Full;
+            }
+            names.push(name);
+        }
+        if next == 0 {
+            return if names.is_empty() { Changes::Full } else { Changes::Delta(names) };
+        }
+        if next < 12 || next > bytes.len() - off {
+            return Changes::Full;
+        }
+        off += next;
+    }
+    Changes::Full
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(action: u32, name: &str, last: bool) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let name_bytes = units.len() * 2;
+        let raw_len = 12 + name_bytes;
+        let padded = (raw_len + 3) & !3;
+        let next = if last { 0u32 } else { padded as u32 };
+        let mut out = Vec::with_capacity(padded);
+        out.extend_from_slice(&next.to_le_bytes());
+        out.extend_from_slice(&action.to_le_bytes());
+        out.extend_from_slice(&(name_bytes as u32).to_le_bytes());
+        for u in units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out.resize(padded, 0);
+        out
+    }
+
+    #[test]
+    fn parses_incremental_records_and_falls_back_on_overflow() {
+        let mut buf = record(3, "Report 0.txt", false);
+        buf.extend(record(3, "report 0.txt", false));
+        buf.extend(record(1, "新建文件夹", true));
+        assert_eq!(parse_changes_bytes(&buf), Changes::Delta(vec!["Report 0.txt".into(), "新建文件夹".into()]));
+
+        // Truncated record falls back safely to Full.
+        assert_eq!(parse_changes_bytes(&buf[..buf.len() - 5]), Changes::Full);
+
+        // Burst past cap degrades cleanly to Full.
+        let mut big = Vec::new();
+        for i in 0..=MAX_DELTA_NAMES {
+            big.extend(record(3, &format!("f{i}.txt"), i == MAX_DELTA_NAMES));
+        }
+        assert_eq!(parse_changes_bytes(&big), Changes::Full);
+
+        // Merging combines deltas and upgrades past cap.
+        let mut c = Changes::Delta(vec!["a.txt".into()]);
+        c.merge(Changes::Delta(vec!["A.TXT".into(), "b.txt".into()]));
+        assert_eq!(c, Changes::Delta(vec!["a.txt".into(), "b.txt".into()]));
+        c.merge(Changes::Full);
+        assert_eq!(c, Changes::Full);
+    }
 }

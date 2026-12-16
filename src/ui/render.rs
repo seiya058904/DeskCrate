@@ -14,9 +14,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1Layer, ID2D1LinearGradientBrush,
@@ -263,7 +263,7 @@ impl Renderer {
         wrap: Wrap,
         icon: bool,
     ) -> Option<IDWriteTextFormat> {
-        let key = ((size * 100.0) as u32, weight.0, align, wrap, icon);
+        let key = ((size * 100.0).round() as u32, weight.0, align, wrap, icon);
         if let Some(f) = self.formats.borrow().get(&key) {
             return Some(f.clone());
         }
@@ -458,10 +458,19 @@ impl Canvas<'_> {
 
     /// Fills `r` with a linear gradient from (x0,y0) to (x1,y1) through `stops`.
     pub fn fill_gradient(&self, r: RectF, from: (f32, f32), to: (f32, f32), stops: &[(f32, Rgba)]) {
-        let st: Vec<D2D1_GRADIENT_STOP> =
-            stops.iter().map(|&(p, c)| D2D1_GRADIENT_STOP { position: p, color: c.d2d() }).collect();
+        let mut stack = [D2D1_GRADIENT_STOP::default(); 8];
+        let heap;
+        let st: &[D2D1_GRADIENT_STOP] = if stops.len() <= stack.len() {
+            for (dst, &(p, c)) in stack.iter_mut().zip(stops) {
+                *dst = D2D1_GRADIENT_STOP { position: p, color: c.d2d() };
+            }
+            &stack[..stops.len()]
+        } else {
+            heap = stops.iter().map(|&(p, c)| D2D1_GRADIENT_STOP { position: p, color: c.d2d() }).collect::<Vec<_>>();
+            &heap
+        };
         unsafe {
-            let Ok(coll) = self.rt.CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
+            let Ok(coll) = self.rt.CreateGradientStopCollection(st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
                 return;
             };
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
@@ -551,7 +560,16 @@ impl Canvas<'_> {
     }
 
     pub fn bitmap(&self, b: &ID2D1Bitmap, r: RectF, opacity: f32) {
-        unsafe { self.rt.DrawBitmap(b, Some(&rect(r)), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+        let sz = unsafe { b.GetPixelSize() };
+        let scale = crate::win::scale(self.dpi);
+        let dw = (r.w() * scale - sz.width as f32).abs();
+        let dh = (r.h() * scale - sz.height as f32).abs();
+        let mode = if dw < 0.25 && dh < 0.25 {
+            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else {
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+        };
+        unsafe { self.rt.DrawBitmap(b, Some(&rect(r)), opacity, mode, None) };
     }
 
     /// Draws `b` aspect-fitted into `r`, bottom-centred like Explorer thumbnails.
@@ -579,7 +597,7 @@ impl Canvas<'_> {
         if let Some(s) = shadow {
             let d = 1.0 / crate::win::scale(self.dpi).max(1.0);
             unsafe {
-                self.rt.DrawTextLayout(pt(x, y + d.max(0.75)), l, self.brush(s), D2D1_DRAW_TEXT_OPTIONS_NONE);
+                self.rt.DrawTextLayout(pt(x, y + d.max(0.75)), l, self.brush(s), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
         self.text_layout(l, x, y, c);

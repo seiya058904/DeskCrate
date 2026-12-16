@@ -276,7 +276,7 @@ pub struct GridState {
     snapshot_loaded: bool,
     reload_revision: u64,
     reload_pending: bool,
-    reload_dirty: bool,
+    reload_dirty: Option<win::watcher::Changes>,
     reload_options: (bool, bool),
     filter: Option<TextInput>,
     filter_surrogate: Option<u16>,
@@ -311,10 +311,12 @@ pub struct GridState {
     outside_ticks: u8,
     pub watch: Option<win::watcher::WatchId>,
     pub error: Option<String>,
-    fx: Vec<(Fx, Tween)>,
+    fx: Vec<(Fx, Tween, bool)>,
     scroll_tw: Option<Tween>,
     /// Scrollbar visibility (auto-hides after inactivity).
     bar: Tween,
+    bar_active: bool,
+    bar_last_alpha: u8,
     /// Keyboard focus item (lead of a Shift range; `anchor` is the other end).
     lead: Option<usize>,
     /// Sole selection and when it became sole (slow-click rename gating).
@@ -329,11 +331,14 @@ pub struct GridState {
     tip_for: Option<usize>,
     /// Snap edge glow (left, top, right, bottom).
     glow: [Tween; 4],
+    glow_active: [bool; 4],
     /// Transient in-grid feedback (upstream `WidgetFeedbackPresenter`): text, shown at.
     toast: Option<(String, f64)>,
     ime_position: Option<POINT>,
-    /// Set by a paint that left animations running; consumed by `frame`.
+    /// Set when a full-window repaint is required on the next animation frame.
     wants_frame: bool,
+    /// True when the last paint of the content area showed at least one icon placeholder.
+    has_pending_icons: bool,
 }
 
 pub struct Grid {
@@ -377,7 +382,7 @@ impl Grid {
                 items: ItemView::default(),
                 reload_revision: 0,
                 reload_pending: false,
-                reload_dirty: false,
+                reload_dirty: None,
                 reload_options: (false, false),
                 filter: None,
                 filter_surrogate: None,
@@ -415,6 +420,8 @@ impl Grid {
                 fx: Vec::new(),
                 scroll_tw: None,
                 bar: Tween::at(0.0),
+                bar_active: false,
+                bar_last_alpha: 0,
                 lead: None,
                 sole_since: None,
                 expand_ready: None,
@@ -423,9 +430,11 @@ impl Grid {
                 tooltip: HWND::default(),
                 tip_for: None,
                 glow: [Tween::at(0.0); 4],
+                glow_active: [false; 4],
                 toast: None,
                 ime_position: None,
                 wants_frame: false,
+                has_pending_icons: false,
             }),
             weak: RefCell::new(Weak::new()),
             ime_position: Cell::new(None),
@@ -459,14 +468,55 @@ impl Grid {
 
     /// Shows a short feedback pill at the bottom of the grid.
     fn toast(&self, text: String) {
-        {
+        let band = {
             let mut st = self.st.borrow_mut();
             st.toast = Some((text, motion::now_ms()));
-            st.wants_frame = true;
-        }
+            Self::toast_band_px(&st)
+        };
+        app().request_frame();
         let hwnd = self.hwnd();
         unsafe { SetTimer(Some(hwnd), TIMER_TOAST_FADE, (TOAST_MS - TOAST_FADE_OUT_MS) as u32, None) };
-        render::invalidate(hwnd);
+        render::invalidate_area(hwnd, &band);
+    }
+
+    fn toast_band_px(st: &GridState) -> RECT {
+        RECT {
+            left: 0,
+            top: (st.size.1 - (50.0 * Self::scale(st)).ceil() as i32).max(0),
+            right: st.size.0,
+            bottom: st.size.1,
+        }
+    }
+
+    fn content_band_px(st: &GridState) -> RECT {
+        RECT {
+            left: 0,
+            top: (Self::content_area(st).t * Self::scale(st)).floor().max(0.0) as i32,
+            right: st.size.0,
+            bottom: st.size.1,
+        }
+    }
+
+    fn dip_to_px_rect(st: &GridState, r: RectF) -> RECT {
+        let s = Self::scale(st);
+        RECT {
+            left: (r.l * s).floor().max(0.0) as i32,
+            top: (r.t * s).floor().max(0.0) as i32,
+            right: (r.r * s).ceil().min(st.size.0 as f32) as i32,
+            bottom: (r.b * s).ceil().min(st.size.1 as f32) as i32,
+        }
+    }
+
+    /// Invalidates the content area only when this view was waiting on icons.
+    pub fn on_icons_ready(&self) {
+        let area = {
+            let st = self.st.borrow();
+            if !st.has_pending_icons || Self::capsule_look(&st) {
+                return;
+            }
+            Self::content_band_px(&st)
+        };
+        render::invalidate_area(self.hwnd(), &area);
     }
 
     /// Creates the native window for the *expanded* rect (screen px), folds it if
@@ -550,16 +600,24 @@ impl Grid {
     /// Requests a new snapshot, keeping the current view during a refresh of
     /// the same folder. A changed path must drop old items before users can act.
     pub fn reload(&self) {
+        self.reload_changes(win::watcher::Changes::Full);
+    }
+
+    pub fn reload_changes(&self, changes: win::watcher::Changes) {
         let hwnd = self.hwnd();
         let options = (app().cfg().appearance.show_hidden, app().hide_ext.get());
         let (dir_changed, cancel_drag) = {
             let mut st = self.st.borrow_mut();
             let dir_changed = st.snapshot_dir != st.dir;
             if !dir_changed && st.reload_pending && options == st.reload_options {
-                st.reload_dirty = true;
+                match &mut st.reload_dirty {
+                    Some(existing) => existing.merge(changes),
+                    None => st.reload_dirty = Some(changes),
+                }
                 return;
             }
             let mut cancel_drag = false;
+            let can_patch = !dir_changed && st.snapshot_loaded && st.error.is_none() && options == st.reload_options;
             if dir_changed {
                 st.snapshot_dir = st.dir.clone();
                 st.snapshot_loaded = false;
@@ -574,13 +632,18 @@ impl Grid {
                 Self::refilter(&mut st);
             }
             st.reload_options = options;
-            st.reload_dirty = false;
+            st.reload_dirty = None;
             st.reload_pending = !st.dir.is_empty();
             st.reload_revision = if !st.reload_pending {
                 app().folders.cancel(self.token);
                 0
             } else {
-                app().folders.request(self.token, st.dir.clone(), options.0, options.1)
+                match changes {
+                    win::watcher::Changes::Delta(names) if can_patch && names.len() * 16 < st.items.all.len() => {
+                        app().folders.request_patch(self.token, st.dir.clone(), options.0, options.1, names)
+                    }
+                    _ => app().folders.request(self.token, st.dir.clone(), options.0, options.1),
+                }
             };
             (dir_changed, cancel_drag)
         };
@@ -595,18 +658,107 @@ impl Grid {
         }
     }
 
-    pub fn apply_reload(&self, revision: u64, result: Result<shell::items::FolderSnapshot, u32>) {
+    pub fn apply_reload(&self, revision: u64, result: Result<shell::items::FolderUpdate, u32>) {
         let dirty = {
             let mut st = self.st.borrow_mut();
             if revision != st.reload_revision || st.snapshot_dir != st.dir {
                 return;
             }
             st.reload_pending = false;
-            std::mem::take(&mut st.reload_dirty)
+            st.reload_dirty.take()
         };
-        self.install_reload(result, dirty);
-        if dirty {
-            self.reload();
+        match result {
+            Ok(shell::items::FolderUpdate::Full(snapshot)) => self.install_reload(Ok(snapshot), dirty.is_some()),
+            Ok(shell::items::FolderUpdate::Patch(probes)) => self.install_patch(probes, dirty.is_some()),
+            Err(code) => self.install_reload(Err(code), dirty.is_some()),
+        }
+        if let Some(next) = dirty {
+            self.reload_changes(next);
+        }
+    }
+
+    fn install_patch(&self, probes: Vec<shell::items::Probe>, dirty: bool) {
+        let ap_thumbs = app().cfg().appearance.thumbnails;
+        let m = self.metrics();
+        let (invalidate_full, invalidate_band, cancel_drag) = {
+            let mut st_guard = self.st.borrow_mut();
+            let st = &mut *st_guard;
+            let hide_ext = st.reload_options.1;
+            let mut keep: std::collections::HashSet<String> = if st.selected.iter().any(|s| *s) {
+                st.items.iter().zip(st.selected.iter()).filter(|(_, s)| **s).map(|(i, _)| i.name.clone()).collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+            let outcome = shell::items::apply_probes(&mut st.items.all, &mut st.latest_item, probes, hide_ext);
+            if !outcome.structure_changed {
+                let pending_resolved =
+                    st.pending_select.as_ref().is_some_and(|name| st.items.iter().any(|it| &it.name == name));
+                if pending_resolved && let Some(name) = st.pending_select.take() {
+                    let flags: Vec<bool> = st.items.iter().map(|i| i.name == name).collect();
+                    st.selected = Selection::new(flags);
+                    drop(st_guard);
+                    render::invalidate(self.hwnd());
+                    return;
+                }
+                if outcome.meta_changed.is_empty() {
+                    return;
+                }
+                if Self::capsule_look(st) {
+                    (outcome.latest_changed, None, false)
+                } else {
+                    // Only repaint visible tiles whose visual appearance (thumbnail/hidden/per-file icon) can change.
+                    let gl = Self::grid_layout(st, &m);
+                    let area = Self::content_area(st);
+                    let visible = gl.visible(area.h(), st.scroll);
+                    let mut band: Option<RectF> = None;
+                    for &raw_idx in &outcome.meta_changed {
+                        let vis_idx = match &st.items.filtered {
+                            Some(indices) => indices.binary_search(&raw_idx).ok(),
+                            None => Some(raw_idx),
+                        };
+                        let Some(vi) = vis_idx.filter(|vi| visible.contains(vi)) else { continue };
+                        let item = &st.items.all[raw_idx];
+                        let affects_visual = ap_thumbs && !item.is_dir() && shell::icons::has_thumbnail(item.ext_raw())
+                            || item.is_dir() && item.attrs & 0x5 != 0
+                            || item.attrs & 0x2 != 0;
+                        if affects_visual {
+                            let r = gl.tile_rect(&m, vi, st.scroll).inset(-2.0, -2.0);
+                            band = Some(match band {
+                                Some(b) => RectF::new(b.l.min(r.l), b.t.min(r.t), b.r.max(r.r), b.b.max(r.b)),
+                                None => r,
+                            });
+                        }
+                    }
+                    (false, band.map(|r| Self::dip_to_px_rect(st, r)), false)
+                }
+            } else {
+                let has_pending =
+                    st.pending_select.as_ref().is_some_and(|name| st.items.all.iter().any(|item| &item.name == name));
+                if (has_pending || !dirty)
+                    && let Some(name) = st.pending_select.take()
+                {
+                    keep.clear();
+                    keep.insert(name);
+                }
+                Self::refilter(st);
+                if !keep.is_empty() {
+                    st.selected = Selection::new(st.items.iter().map(|i| keep.contains(&i.name)).collect());
+                }
+                st.drop_hl = None;
+                let cancel = Self::cancel_indexed_drag(st);
+                (true, None, cancel)
+            }
+        };
+        if cancel_drag {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        if invalidate_full {
+            self.clamp_scroll();
+            render::invalidate(self.hwnd());
+        } else if let Some(rect) = invalidate_band {
+            render::invalidate_area(self.hwnd(), &rect);
         }
     }
 
@@ -800,7 +952,8 @@ impl Grid {
             }
             let to = if collapse { Self::capsule_px(&st) } else { Self::expanded_px(&st) } as f32;
             // Spring tuned so ~90 % of the travel lands within the upstream
-            // SoftOut window; closing is 0.78× like upstream. Slight underdamping kills the\n            // slow tail; any overshoot is clamped to the capsule/expanded size.
+            // SoftOut window; closing is 0.78× like upstream. Slight underdamping kills the
+            // slow tail; any overshoot is clamped to the capsule/expanded size.
             let (resp, damp) = if collapse { (base * 0.78 * 0.00075, 0.9) } else { (base * 0.00075, 0.86) };
             if base > 0.0 && animate {
                 let spring = match st.fold {
@@ -810,7 +963,7 @@ impl Grid {
                         spring.tune(resp, damp);
                         spring
                     }
-                    _ => Spring::new(st.size.1 as f32, to, resp, damp, now),
+                    _ => Spring::new(st.size.1 as f32, to, resp, damp, now - app().frame_period_ms()),
                 };
                 st.fold = Fold::Animating { spring, collapsing: collapse };
             } else {
@@ -820,6 +973,8 @@ impl Grid {
         };
         if !matches!(self.st.borrow().fold, Fold::Animating { .. }) {
             self.apply_height(to.round() as i32);
+        } else {
+            app().request_frame();
         }
         render::invalidate(hwnd);
         let (id, mode) = {
@@ -884,6 +1039,43 @@ impl Grid {
         st.edit.is_some() || !matches!(st.drag, Drag::None) || st.drop_hl.is_some() || st.slide.is_some()
     }
 
+    fn union_rect(acc: &mut Option<RectF>, r: RectF) {
+        *acc = Some(match *acc {
+            Some(a) => RectF::new(a.l.min(r.l), a.t.min(r.t), a.r.max(r.r), a.b.max(r.b)),
+            None => r,
+        });
+    }
+
+    fn fx_rect(st: &GridState, m: &TileMetrics, fx: Fx) -> Option<RectF> {
+        let area = Self::content_area(st);
+        match fx {
+            Fx::Tile(i) | Fx::Press(i) if !Self::capsule_look(st) && i < st.items.len() => {
+                let r = Self::grid_layout(st, m).tile_rect(m, i, st.scroll).inset(-3.0, -3.0);
+                r.intersects(&area).then_some(RectF::new(
+                    r.l.max(area.l - 2.0),
+                    r.t.max(area.t),
+                    r.r.min(area.r + 2.0),
+                    r.b.min(area.b),
+                ))
+            }
+            Fx::Expand(i) if !Self::capsule_look(st) && i < st.items.len() => {
+                let r = Self::grid_layout(st, m).tile_rect(m, i, st.scroll);
+                r.intersects(&area).then_some(RectF::new(r.l - 2.0, r.t.max(area.t) - 2.0, r.r + 2.0, area.b))
+            }
+            Fx::Button(b) | Fx::PressButton(b) => Some(Self::button_rect(st, b).inset(-3.0, -3.0)),
+            Fx::Tab(i) => st.tab_rects.get(i).map(|r| r.inset(-2.0, -2.0)),
+            Fx::Hit(i) if !Self::capsule_look(st) && i < st.hits.len() => {
+                let y = Self::hits_top(st, m) + HITS_HEADER_H + i as f32 * HITS_ROW_H;
+                let r = RectF::new(area.l, y, area.r, y + HITS_ROW_H);
+                r.intersects(&area).then_some(RectF::new(r.l, r.t.max(area.t), r.r, r.b.min(area.b)))
+            }
+            Fx::Grip => {
+                Some(RectF::new(0.0, 0.0, theme::CAPSULE_PAD_L + theme::CAPSULE_IDENTITY_W + 4.0, Self::dims(st).1))
+            }
+            _ => None,
+        }
+    }
+
     /// One display frame: steps fold, slide, scroll and hover animations.
     pub fn frame(&self, now: f64) -> bool {
         let hwnd = self.hwnd();
@@ -892,45 +1084,228 @@ impl Grid {
         }
         let (mut any, fold_paint) = self.step_fold(now);
         any |= self.step_slide(now);
-        let (repaint, dirty) = {
+        let m = self.metrics();
+        let outer = theme::corner_radii(app().cfg().appearance.corner).0;
+        let (repaint, dirty, scroll_blit) = {
             let mut st = self.st.borrow_mut();
             let full = fold_paint | std::mem::take(&mut st.wants_frame);
-            let mut scrolled = false;
+            let mut band: Option<RectF> = None;
+            let (w, h) = Self::dims(&st);
+            let s = Self::scale(&st);
+            let area = Self::content_area(&st);
+
+            let mut scroll_delta_px = 0i32;
+            let mut scrolled_full = false;
+            let old_scroll = st.scroll;
+            let mut scroll_settled = false;
             if let Some(tw) = st.scroll_tw {
-                let previous = st.scroll;
-                st.scroll = tw.value(now);
-                scrolled = st.scroll != previous;
-                if !tw.active(now) {
+                let raw = tw.value(now);
+                let active = tw.active(now);
+                let old_px = (st.scroll * s).round() as i32;
+                let old_aligned = (st.scroll * s - old_px as f32).abs() < 1e-3;
+                let new_px = (raw * s).round() as i32;
+                if !active {
+                    scroll_settled = true;
+                    let new_aligned = (raw * s - new_px as f32).abs() < 1e-3;
+                    if old_aligned && new_aligned && new_px != old_px {
+                        st.scroll = new_px as f32 / s;
+                        scroll_delta_px = new_px - old_px;
+                    } else if (raw - st.scroll).abs() > 1e-4 {
+                        st.scroll = raw;
+                        scrolled_full = true;
+                    }
                     st.scroll_tw = None;
+                } else if new_px != old_px {
+                    st.scroll = new_px as f32 / s;
+                    if old_aligned {
+                        scroll_delta_px = new_px - old_px;
+                    } else {
+                        scrolled_full = true;
+                    }
                 }
                 any |= st.scroll_tw.is_some();
             }
-            let mut toast_changed = false;
+
+            let bar_now = st.bar.active(now);
+            let bar_alpha = (st.bar.value(now) * 102.0).round() as u8;
+            let mut bar_strip: Option<RECT> = None;
+            if bar_now || st.bar_active {
+                if bar_alpha != st.bar_last_alpha || !bar_now {
+                    st.bar_last_alpha = bar_alpha;
+                    if let Some(thumb) = Self::scrollbar_thumb(&st, &m, area, st.scroll) {
+                        let r = RectF::new(
+                            (w - 14.0).max(0.0),
+                            (thumb.t - 2.0).max(area.t),
+                            w,
+                            (thumb.b + 2.0).min(area.b),
+                        );
+                        bar_strip = Some(Self::dip_to_px_rect(&st, r));
+                    }
+                }
+                st.bar_active = bar_now;
+                any |= bar_now;
+            }
+
             if let Some((_, start)) = st.toast {
                 let age = now - start;
                 if age >= TOAST_MS {
                     st.toast = None;
-                    toast_changed = true;
+                    Self::union_rect(&mut band, RectF::new(0.0, (h - 50.0).max(0.0), w, h));
                 } else {
                     let moving = age < TOAST_RISE_MS || age >= TOAST_MS - TOAST_FADE_OUT_MS;
-                    toast_changed = moving;
+                    if moving {
+                        Self::union_rect(&mut band, RectF::new(0.0, (h - 50.0).max(0.0), w, h));
+                    }
                     any |= moving;
                 }
             }
-            any |= st.bar.active(now);
-            let dirty = (!full && (scrolled || toast_changed)).then(|| RECT {
-                left: 0,
-                top: if scrolled {
-                    (Self::content_area(&st).t * Self::scale(&st)).floor() as i32
+
+            // Active hover/press/expand/grip micro-animations only dirty their own bounds.
+            let mut active_fx = Vec::new();
+            for (fx, tw, dirty_flag) in st.fx.iter_mut() {
+                let running = tw.active(now);
+                if running || *dirty_flag {
+                    active_fx.push(*fx);
+                    *dirty_flag = running;
+                    any |= running;
+                }
+            }
+            for fx in active_fx {
+                if let Some(r) = Self::fx_rect(&st, &m, fx) {
+                    Self::union_rect(&mut band, r);
+                }
+            }
+            st.fx.retain(|(_, tw, dirty_flag)| *dirty_flag || tw.active(now) || tw.target() > 0.0);
+
+            for i in 0..4 {
+                let running = st.glow[i].active(now);
+                if running || st.glow_active[i] {
+                    let gr = match i {
+                        0 => RectF::new(0.0, 0.0, theme::SNAP_GLOW + 1.0, h),
+                        1 => RectF::new(0.0, 0.0, w, theme::SNAP_GLOW + 1.0),
+                        2 => RectF::new((w - theme::SNAP_GLOW - 1.0).max(0.0), 0.0, w, h),
+                        _ => RectF::new(0.0, (h - theme::SNAP_GLOW - 1.0).max(0.0), w, h),
+                    };
+                    Self::union_rect(&mut band, gr);
+                    st.glow_active[i] = running;
+                    any |= running;
+                }
+            }
+
+            // Fast blit-scroll path: shift already-rasterized interior pixels via ScrollWindowEx
+            // and only re-rasterize the newly exposed strip + narrow scrollbar column.
+            let top_px = area.t * s;
+            let bot_px = area.b * s;
+            let edge_aligned = (top_px - top_px.round()).abs() < 0.01 && (bot_px - bot_px.round()).abs() < 0.01;
+            let scroll_clip = RECT {
+                left: (area.l * s).floor().max(0.0) as i32,
+                top: top_px.round().max(0.0) as i32,
+                right: ((w - 14.0).min(area.r) * s).floor().max(0.0) as i32,
+                bottom: bot_px.round().max(0.0) as i32,
+            };
+            let clip_h = scroll_clip.bottom - scroll_clip.top;
+            let can_blit = !full
+                && edge_aligned
+                && scroll_delta_px != 0
+                && !scrolled_full
+                && band.is_none()
+                && outer <= theme::CONTENT_PAD_BOTTOM
+                && clip_h > 0
+                && scroll_clip.right > scroll_clip.left
+                && scroll_delta_px.abs() * 2 < clip_h
+                && matches!(st.fold, Fold::Expanded)
+                && matches!(st.drag, Drag::None)
+                && st.edit.is_none()
+                && st.toast.is_none()
+                && st.drop_hl.is_none()
+                && st.error.is_none()
+                && Self::name_expansion(&st, now).is_none()
+                && st.glow.iter().all(|g| g.value(now) <= 0.001);
+
+            let scroll_blit = if can_blit {
+                let tiles_right = if st.hits.is_empty() {
+                    let gl = Self::grid_layout(&st, &m);
+                    gl.origin_x + gl.cols as f32 * gl.cell_w
                 } else {
-                    (st.size.1 - (44.0 * Self::scale(&st)).ceil() as i32).max(0)
-                },
-                right: st.size.0,
-                bottom: st.size.1,
-            });
-            (full || scrolled || toast_changed, dirty)
+                    area.r
+                };
+                let right_strip = if scroll_clip.right < st.size.0 && tiles_right * s > scroll_clip.right as f32 {
+                    Some(RECT {
+                        left: scroll_clip.right,
+                        top: scroll_clip.top,
+                        right: st.size.0,
+                        bottom: scroll_clip.bottom,
+                    })
+                } else if bar_alpha > 0 || bar_strip.is_some() {
+                    let old_t = Self::scrollbar_thumb(&st, &m, area, old_scroll);
+                    let new_t = Self::scrollbar_thumb(&st, &m, area, st.scroll);
+                    match (old_t, new_t) {
+                        (Some(ot), Some(nt)) => {
+                            let moved = (ot.t * s * 4.0).round() as i32 != (nt.t * s * 4.0).round() as i32
+                                || (ot.b * s * 4.0).round() as i32 != (nt.b * s * 4.0).round() as i32;
+                            if moved || bar_strip.is_some() || scroll_settled {
+                                let r = RectF::new(
+                                    (w - 14.0).max(0.0),
+                                    (ot.t.min(nt.t) - 2.0).max(area.t),
+                                    w,
+                                    (ot.b.max(nt.b) + 2.0).min(area.b),
+                                );
+                                Some(Self::dip_to_px_rect(&st, r))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => bar_strip,
+                    }
+                } else {
+                    None
+                };
+                Some((scroll_clip, scroll_delta_px, right_strip))
+            } else {
+                if scroll_delta_px != 0 || scrolled_full {
+                    Self::union_rect(&mut band, RectF::new(0.0, area.t, w, h));
+                } else if scroll_settled
+                    && bar_alpha > 0
+                    && let Some(nt) = Self::scrollbar_thumb(&st, &m, area, st.scroll)
+                {
+                    Self::union_rect(
+                        &mut band,
+                        RectF::new((w - 14.0).max(0.0), (nt.t - 2.0).max(area.t), w, (nt.b + 2.0).min(area.b)),
+                    );
+                }
+                if let Some(bs) = bar_strip {
+                    Self::union_rect(
+                        &mut band,
+                        RectF::new(bs.left as f32 / s, bs.top as f32 / s, bs.right as f32 / s, bs.bottom as f32 / s),
+                    );
+                }
+                None
+            };
+
+            let dirty_px =
+                (!full && scroll_blit.is_none()).then(|| band.map(|r| Self::dip_to_px_rect(&st, r))).flatten();
+            (full || band.is_some() || scroll_blit.is_some(), dirty_px, scroll_blit)
         };
-        if repaint {
+        if let Some((clip, dy_px, right_strip)) = scroll_blit {
+            unsafe {
+                if ScrollWindowEx(hwnd, 0, -dy_px, Some(&clip), Some(&clip), None, None, SW_INVALIDATE) == 0 {
+                    render::invalidate_area(hwnd, &clip);
+                }
+                let _ = UpdateWindow(hwnd);
+            }
+            if let Some(strip) = right_strip {
+                render::invalidate_area(hwnd, &strip);
+                unsafe {
+                    let _ = UpdateWindow(hwnd);
+                }
+            }
+            let st = self.st.borrow();
+            any |= st.wants_frame
+                || st.scroll_tw.is_some()
+                || st.bar_active
+                || st.fx.iter().any(|(_, _, d)| *d)
+                || st.glow_active.iter().any(|&d| d);
+        } else if repaint {
             if let Some(band) = dirty {
                 render::invalidate_area(hwnd, &band);
             } else {
@@ -939,16 +1314,18 @@ impl Grid {
             unsafe {
                 let _ = UpdateWindow(hwnd);
             }
-            // The paint re-arms `wants_frame` if hover fades are still running.
-            any |= self.st.borrow().wants_frame || self.st.borrow().scroll_tw.is_some();
+            let st = self.st.borrow();
+            any |= st.wants_frame
+                || st.scroll_tw.is_some()
+                || st.bar_active
+                || st.fx.iter().any(|(_, _, d)| *d)
+                || st.glow_active.iter().any(|&d| d);
         }
-        let mut st = self.st.borrow_mut();
-        st.wants_frame |= st.bar.active(now);
         any
     }
 
-    /// Retargets hover fades from the current hover state; called from paint.
-    fn sync_fx(st: &mut GridState, now: f64) {
+    /// Retargets hover fades from the current hover state.
+    fn sync_fx(st: &mut GridState, now: f64) -> bool {
         let press = match st.drag {
             Drag::Pending { index: Some(i), .. } if st.hover == Some(i) => Some(Fx::Press(i)),
             Drag::Pending { button: Some(b), .. } if st.hover_button == Some(b) => Some(Fx::PressButton(b)),
@@ -985,36 +1362,52 @@ impl Grid {
             (_, true) => FX_IN_MS,
             (_, false) => FX_OUT_MS,
         };
-        for (k, tw) in st.fx.iter_mut() {
+        for (k, tw, dirty) in st.fx.iter_mut() {
             if !hot.contains(&Some(*k)) {
+                let prev_target = tw.target();
                 tw.set(0.0, ms(k, false), now);
-            }
-        }
-        for k in hot.into_iter().flatten() {
-            match st.fx.iter_mut().find(|(x, _)| *x == k) {
-                Some((_, tw)) => tw.set(1.0, ms(&k, true), now),
-                None => {
-                    let mut tw = Tween::at(0.0);
-                    tw.set(1.0, ms(&k, true), now);
-                    st.fx.push((k, tw));
+                if (tw.target() - prev_target).abs() > 1e-4 {
+                    *dirty = true;
                 }
             }
         }
-        st.fx.retain(|(_, tw)| tw.active(now) || tw.target() > 0.0);
-        if st.fx.iter().any(|(_, tw)| tw.active(now)) {
-            st.wants_frame = true;
+        for k in hot.into_iter().flatten() {
+            match st.fx.iter_mut().find(|(x, _, _)| *x == k) {
+                Some((_, tw, dirty)) => {
+                    let prev_target = tw.target();
+                    tw.set(1.0, ms(&k, true), now);
+                    if (tw.target() - prev_target).abs() > 1e-4 {
+                        *dirty = true;
+                    }
+                }
+                None => {
+                    let mut tw = Tween::at(0.0);
+                    tw.set(1.0, ms(&k, true), now);
+                    st.fx.push((k, tw, true));
+                }
+            }
         }
+        st.fx.retain(|(_, tw, dirty)| *dirty || tw.active(now) || tw.target() > 0.0);
+        let active = st.fx.iter().any(|(_, tw, dirty)| *dirty || tw.active(now));
+        if active {
+            app().request_frame();
+        }
+        active
     }
 
     fn bar_show(st: &mut GridState, hwnd: HWND) {
         let now = motion::now_ms();
+        let prev = st.bar.target();
         st.bar.set(1.0, 120.0, now);
-        st.wants_frame = true;
+        if (st.bar.target() - prev).abs() > 1e-4 || st.bar.active(now) {
+            st.bar_active = true;
+            app().request_frame();
+        }
         unsafe { SetTimer(Some(hwnd), TIMER_BAR, BAR_HIDE_MS, None) };
     }
 
     fn fx(st: &GridState, k: Fx, now: f64) -> f32 {
-        st.fx.iter().find(|(x, _)| *x == k).map_or(0.0, |(_, tw)| tw.value(now))
+        st.fx.iter().find(|(x, _, _)| *x == k).map_or(0.0, |(_, tw, _)| tw.value(now))
     }
 
     fn smart(&self) -> bool {
@@ -1089,7 +1482,7 @@ impl Grid {
         st.lead = None;
         st.sole_since = None;
         st.expand_ready = None;
-        st.fx.retain(|(fx, _)| !matches!(fx, Fx::Tile(_) | Fx::Press(_) | Fx::Expand(_)));
+        st.fx.retain(|(fx, _, _)| !matches!(fx, Fx::Tile(_) | Fx::Press(_) | Fx::Expand(_)));
     }
 
     fn filter_text(&self) -> Option<String> {
@@ -1192,7 +1585,7 @@ impl Grid {
             st.hits_total = total;
             st.hit_sel = None;
             st.hit_hover = None;
-            st.fx.retain(|(f, _)| !matches!(f, Fx::Hit(_)));
+            st.fx.retain(|(f, _, _)| !matches!(f, Fx::Hit(_)));
             if matches!(st.drag, Drag::PendingHit { .. }) {
                 st.drag = Drag::None;
                 true
@@ -1353,6 +1746,7 @@ impl Grid {
                 SetTimer(Some(hwnd), TIMER_HOVER_HIDE, 250, None);
             }
         }
+        app().request_frame();
         render::invalidate(hwnd);
     }
 
@@ -1381,6 +1775,7 @@ impl Grid {
             y.tune(0.28, 1.0);
             st.slide = Some(Slide { x, y, hide: true });
         }
+        app().request_frame();
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_HOVER_HIDE);
         }
@@ -1570,17 +1965,17 @@ impl Grid {
             return self.ime_position.get();
         }
         let app = app();
-        let theme = app.theme.borrow().clone();
-        let ap = app.cfg().appearance.clone();
+        let theme = app.theme.borrow();
+        let cfg = app.cfg();
+        let ap = &cfg.appearance;
         let m = self.metrics();
         let Ok(mut st) = self.st.try_borrow_mut() else { return None };
         let dpi = st.dpi;
-        let title = Self::title_of(&st);
         let st = &mut *st;
         st.ime_position = None;
         let t0 = crate::util::log_enabled().then(std::time::Instant::now);
         app.renderer.paint(hdc, dirty, dpi, |cv| {
-            self.draw(cv, st, &theme, &ap, &m, &title);
+            self.draw(cv, st, &theme, ap, &m);
         });
         if let Some(ms) = t0.map(|t| t.elapsed().as_secs_f32() * 1000.0).filter(|ms| *ms > 12.0) {
             crate::log!("paint {} took {ms:.1} ms", self.id);
@@ -1612,7 +2007,6 @@ impl Grid {
         th: &theme::Theme,
         ap: &crate::config::Appearance,
         m: &TileMetrics,
-        title: &str,
     ) {
         let (w, h) = Self::dims(st);
         let s = Self::scale(st);
@@ -1624,14 +2018,21 @@ impl Grid {
             win::material::Applied::AccentBlur => th.tint.with_alpha(ap.tint.max(0.45)),
             win::material::Applied::Solid => th.tint.with_alpha(0.94),
         };
-        cv.fill_round(full, outer, tint);
+        let touches_corners = outer > 0.0
+            && (cv.dirty.t < outer || cv.dirty.b > h - outer || cv.dirty.l < outer || cv.dirty.r > w - outer);
+        if touches_corners {
+            cv.fill_round(full, outer, tint);
+        } else {
+            cv.fill_rect(cv.dirty, tint);
+        }
         let now = motion::now_ms();
         Self::sync_fx(st, now);
 
         // ---- title row / capsule ----
         let capsule = Self::capsule_look(st);
         if capsule {
-            self.draw_capsule(cv, st, th, title, now);
+            let title = Self::title_of(st);
+            self.draw_capsule(cv, st, th, &title, now);
             self.draw_buttons(cv, st, th, inner, now);
             if let Some(None) = st.drop_hl {
                 cv.stroke_round(full.inset(1.0, 1.0), (outer - 1.0).max(0.0), th.neutral_line, 1.5);
@@ -1639,91 +2040,100 @@ impl Grid {
             Self::draw_glow(cv, st, th, now);
             return;
         }
-        let row_h = Self::row_h(st);
-        let icon_r = RectF::new(
-            theme::TITLE_PAD_L,
-            ((row_h - theme::TITLE_ICON) / 2.0).round(),
-            theme::TITLE_PAD_L + theme::TITLE_ICON,
-            ((row_h - theme::TITLE_ICON) / 2.0).round() + theme::TITLE_ICON,
-        );
-        if st.filter.is_none() {
-            cv.vector(crate::ui::vector::LAPTOP, 20.0, icon_r);
-        }
-        let text_l = icon_r.r + theme::TITLE_ICON_GAP;
-        let buttons = Self::visible_buttons(st);
-        let mut right = w - theme::TITLE_PAD_R;
-        if let Some(last) = buttons.last() {
-            right = Self::button_rect(st, *last).l - 4.0;
-        }
-        let text_r = right.max(text_l + 10.0);
-        let editing_title = st.edit.as_ref().is_some_and(|e| e.title);
-        if editing_title {
-            self.draw_edit(cv, st, th, m, RectF::new(text_l, 0.0, text_r, row_h), s);
-        } else if st.filter.is_some() {
-            self.draw_filter_pill(cv, st, th, icon_r, inner, s);
-        } else if self.kind == Kind::Drawer && !st.tabs.is_empty() {
-            self.draw_tabs(cv, st, th, text_l, text_r, inner);
-        } else {
-            cv.text(
-                title,
-                RectF::new(text_l, 0.0, text_r, row_h - 2.0),
-                theme::TITLE_TEXT,
-                false,
-                Align::Leading,
-                th.text,
+        if cv.dirty.t < Self::title_h() {
+            let row_h = Self::row_h(st);
+            let icon_r = RectF::new(
+                theme::TITLE_PAD_L,
+                ((row_h - theme::TITLE_ICON) / 2.0).round(),
+                theme::TITLE_PAD_L + theme::TITLE_ICON,
+                ((row_h - theme::TITLE_ICON) / 2.0).round() + theme::TITLE_ICON,
             );
+            if st.filter.is_none() {
+                cv.vector(crate::ui::vector::LAPTOP, 20.0, icon_r);
+            }
+            let text_l = icon_r.r + theme::TITLE_ICON_GAP;
+            let buttons = Self::visible_buttons(st);
+            let mut right = w - theme::TITLE_PAD_R;
+            if let Some(last) = buttons.last() {
+                right = Self::button_rect(st, *last).l - 4.0;
+            }
+            let text_r = right.max(text_l + 10.0);
+            let editing_title = st.edit.as_ref().is_some_and(|e| e.title);
+            if editing_title {
+                self.draw_edit(cv, st, th, m, RectF::new(text_l, 0.0, text_r, row_h), s);
+            } else if st.filter.is_some() {
+                self.draw_filter_pill(cv, st, th, icon_r, inner, s);
+            } else if self.kind == Kind::Drawer && !st.tabs.is_empty() {
+                self.draw_tabs(cv, st, th, text_l, text_r, inner, now);
+            } else {
+                let title = Self::title_of(st);
+                cv.text(
+                    &title,
+                    RectF::new(text_l, 0.0, text_r, row_h - 2.0),
+                    theme::TITLE_TEXT,
+                    false,
+                    Align::Leading,
+                    th.text,
+                );
+            }
+            self.draw_buttons(cv, st, th, inner, now);
+            let dy = Self::title_h() - theme::DIVIDER_MARGIN_B - px / 2.0;
+            cv.line(theme::DIVIDER_MARGIN_H, dy, w - theme::DIVIDER_MARGIN_H, dy, th.divider, px);
         }
-        self.draw_buttons(cv, st, th, inner, now);
         if let Some(None) = st.drop_hl {
             cv.stroke_round(full.inset(1.0, 1.0), (outer - 1.0).max(0.0), th.neutral_line, 1.5);
         }
-        let dy = Self::title_h() - theme::DIVIDER_MARGIN_B - px / 2.0;
-        cv.line(theme::DIVIDER_MARGIN_H, dy, w - theme::DIVIDER_MARGIN_H, dy, th.divider, px);
 
         // ---- content ----
         let area = Self::content_area(st);
         let transition = Self::body_transition(st);
         if transition.is_some_and(|(opacity, _, _)| opacity <= 0.0) {
-            self.draw_toast(cv, st, th, now);
+            if st.toast.is_some() && cv.dirty.b >= h - 50.0 {
+                self.draw_toast(cv, st, th, now);
+            }
             Self::draw_glow(cv, st, th, now);
             return;
         }
-        let group = transition
-            .map(|(o, dy, k)| cv.push_group(RectF::new(0.0, Self::title_h(), w, h), o, dy, k))
-            .unwrap_or(false);
-        if let Some(err) = &st.error {
-            let msg = format!("{err}\n{}", st.dir);
-            self.message(cv, area, &msg, th);
-        } else if st.items.is_empty() && st.hits.is_empty() {
-            if !st.reload_pending || st.snapshot_loaded {
-                let msg = match &st.filter {
-                    Some(f) => crate::i18n::trf("grid.no_match", &[&f.text()]),
-                    None => crate::i18n::tr("grid.empty"),
-                };
+        if cv.dirty.b > area.t || transition.is_some() {
+            let group = transition
+                .map(|(o, dy, k)| cv.push_group(RectF::new(0.0, Self::title_h(), w, h), o, dy, k))
+                .unwrap_or(false);
+            if let Some(err) = &st.error {
+                let msg = format!("{err}\n{}", st.dir);
                 self.message(cv, area, &msg, th);
+            } else if st.items.is_empty() && st.hits.is_empty() {
+                if !st.reload_pending || st.snapshot_loaded {
+                    let msg = match &st.filter {
+                        Some(f) => crate::i18n::trf("grid.no_match", &[&f.text()]),
+                        None => crate::i18n::tr("grid.empty"),
+                    };
+                    self.message(cv, area, &msg, th);
+                }
+            } else {
+                if !st.items.is_empty() {
+                    self.draw_tiles(cv, st, th, ap, m, area, inner, s, now);
+                }
+                self.draw_hits(cv, st, th, m, area, inner, s, now);
+                self.draw_scrollbar(cv, st, th, m, area, now);
             }
-        } else {
-            if !st.items.is_empty() {
-                self.draw_tiles(cv, st, th, ap, m, area, inner, s);
+            if let Drag::Marquee { x0, y0, x1, y1 } = st.drag {
+                let r = RectF::new(x0.min(x1), y0.min(y1) - st.scroll, x0.max(x1), y0.max(y1) - st.scroll);
+                cv.clip(area);
+                // Upstream marquee uses the neutral interaction palette, not the accent.
+                cv.fill_rect(r, th.neutral_fill);
+                cv.stroke_round(r, 0.0, th.neutral_line, px);
+                cv.unclip();
             }
-            self.draw_hits(cv, st, th, m, area, inner, s);
-            self.draw_scrollbar(cv, st, th, m, area);
+            if st.edit.as_ref().is_some_and(|e| !e.title) {
+                self.draw_edit(cv, st, th, m, area, s);
+            }
+            if group {
+                cv.pop_group();
+            }
         }
-        if let Drag::Marquee { x0, y0, x1, y1 } = st.drag {
-            let r = RectF::new(x0.min(x1), y0.min(y1) - st.scroll, x0.max(x1), y0.max(y1) - st.scroll);
-            cv.clip(area);
-            // Upstream marquee uses the neutral interaction palette, not the accent.
-            cv.fill_rect(r, th.neutral_fill);
-            cv.stroke_round(r, 0.0, th.neutral_line, px);
-            cv.unclip();
+        if st.toast.is_some() && cv.dirty.b >= h - 50.0 {
+            self.draw_toast(cv, st, th, now);
         }
-        if st.edit.as_ref().is_some_and(|e| !e.title) {
-            self.draw_edit(cv, st, th, m, area, s);
-        }
-        if group {
-            cv.pop_group();
-        }
-        self.draw_toast(cv, st, th, now);
         Self::draw_glow(cv, st, th, now);
     }
 
@@ -1733,37 +2143,49 @@ impl Grid {
         let (w, h) = Self::dims(st);
         let band = theme::SNAP_GLOW;
         let a = th.accent;
-        let stops = [
+        let base_stops = [
             (0.0, a),
             (0.22, a.scale_alpha(180.0 / 255.0)),
             (0.55, a.scale_alpha(70.0 / 255.0)),
             (1.0, a.with_alpha(0.0)),
         ];
+        // Tip fades along the edge (0–12 % and 88–100 %); middle 76 % is one slice.
+        const SLICES: [(f32, f32); 5] = [(0.0, 0.06), (0.06, 0.12), (0.12, 0.88), (0.88, 0.94), (0.94, 1.0)];
         for (i, tw) in st.glow.iter().enumerate() {
             let k = tw.value(now);
             if k <= 0.001 {
                 continue;
             }
-            let st_k: Vec<(f32, Rgba)> = stops.iter().map(|&(p, c)| (p, c.scale_alpha(k))).collect();
+            let edge_r = match i {
+                0 => RectF::new(0.0, 0.0, band, h),
+                1 => RectF::new(0.0, 0.0, w, band),
+                2 => RectF::new(w - band, 0.0, w, h),
+                _ => RectF::new(0.0, h - band, w, h),
+            };
+            if !edge_r.intersects(&cv.dirty) {
+                continue;
+            }
             let vertical = i % 2 == 0;
             let len = if vertical { h } else { w };
-            // Tip fades along the edge (0–12 % and 88–100 %), drawn as slices.
-            const N: usize = 10;
-            for j in 0..N {
-                let (t0, t1) = (j as f32 / N as f32, (j + 1) as f32 / N as f32);
+            for (t0, t1) in SLICES {
                 let mid = (t0 + t1) / 2.0;
                 let tip = motion::smoothstep((mid / 0.12).min((1.0 - mid) / 0.12).min(1.0));
-                let tk: Vec<(f32, Rgba)> = st_k.iter().map(|&(p, c)| (p, c.scale_alpha(tip))).collect();
+                let scale = k * tip;
+                let stops = [
+                    (base_stops[0].0, base_stops[0].1.scale_alpha(scale)),
+                    (base_stops[1].0, base_stops[1].1.scale_alpha(scale)),
+                    (base_stops[2].0, base_stops[2].1.scale_alpha(scale)),
+                    (base_stops[3].0, base_stops[3].1.scale_alpha(scale)),
+                ];
                 let (r, from, to) = match i {
                     0 => (RectF::new(0.0, len * t0, band, len * t1), (0.0, 0.0), (band, 0.0)),
                     2 => (RectF::new(w - band, len * t0, w, len * t1), (w, 0.0), (w - band, 0.0)),
                     1 => (RectF::new(len * t0, 0.0, len * t1, band), (0.0, 0.0), (0.0, band)),
                     _ => (RectF::new(len * t0, h - band, len * t1, h), (0.0, h), (0.0, h - band)),
                 };
-                cv.fill_gradient(r, from, to, &tk);
-            }
-            if tw.active(now) {
-                st.wants_frame = true;
+                if r.intersects(&cv.dirty) {
+                    cv.fill_gradient(r, from, to, &stops);
+                }
             }
         }
     }
@@ -1772,17 +2194,17 @@ impl Grid {
         let now = motion::now_ms();
         let mut st = self.st.borrow_mut();
         let mut changed = false;
-        for (tw, on) in st.glow.iter_mut().zip(edges) {
+        for (i, on) in edges.into_iter().enumerate() {
             let target = if on { 1.0 } else { 0.0 };
-            if (tw.target() - target).abs() > 0.5 {
-                tw.set(target, if on { 160.0 } else { 100.0 }, now);
+            if (st.glow[i].target() - target).abs() > 0.5 {
+                st.glow[i].set(target, if on { 160.0 } else { 100.0 }, now);
+                st.glow_active[i] = true;
                 changed = true;
             }
         }
         if changed {
-            st.wants_frame = true;
             drop(st);
-            render::invalidate(self.hwnd());
+            app().request_frame();
         }
     }
 
@@ -1797,10 +2219,11 @@ impl Grid {
         }
         let (w, h) = Self::dims(st);
         let renderer = cv.renderer();
-        let tw = renderer
+        let max_tw = (w - 40.0).max(16.0);
+        let layout = renderer
             .text_format(12.0, DWRITE_FONT_WEIGHT_NORMAL, Align::Leading, Wrap::Line, false)
-            .and_then(|f| renderer.layout(text, &f, w - 40.0, 30.0))
-            .map_or(60.0, |l| render::text_width(&l));
+            .and_then(|f| renderer.layout(text, &f, max_tw, 28.0));
+        let tw = layout.as_ref().map_or(60.0, render::text_width).min(max_tw);
         let pw = (tw + 24.0).min(w - 16.0);
         let rise = 6.0 * (1.0 - motion::out_cubic(motion::track(age as f32, 0.0, TOAST_RISE_MS as f32)));
         let r = RectF::new((w - pw) / 2.0, h - 42.0 + rise, (w + pw) / 2.0, h - 14.0 + rise);
@@ -1811,7 +2234,9 @@ impl Grid {
         };
         cv.fill_round(r, 6.0, bg.scale_alpha(o));
         cv.stroke_round(r.inset(0.5, 0.5), 6.0, line.scale_alpha(o), 1.0);
-        cv.text(text, r.inset(12.0, 0.0), 12.0, false, Align::Center, th.text.scale_alpha(o));
+        if let Some(l) = layout {
+            cv.text_layout(&l, r.l + (r.w() - tw) / 2.0, r.t, th.text.scale_alpha(o));
+        }
     }
 
     fn draw_buttons(&self, cv: &Canvas, st: &GridState, th: &theme::Theme, inner: f32, now: f64) {
@@ -1882,12 +2307,13 @@ impl Grid {
             return;
         }
         let renderer = cv.renderer();
-        let title_w = renderer
+        let title_layout = renderer
             .text_format(theme::CAPSULE_TITLE, DWRITE_FONT_WEIGHT_NORMAL, Align::Leading, Wrap::Line, false)
-            .and_then(|f| renderer.layout(title, &f, right - text_l, h))
-            .map_or(0.0, |l| render::text_width(&l))
-            .min(right - text_l);
-        cv.text(title, RectF::new(text_l, 0.0, right, h), theme::CAPSULE_TITLE, false, Align::Leading, th.text);
+            .and_then(|f| renderer.layout(title, &f, right - text_l, h));
+        let title_w = title_layout.as_ref().map_or(0.0, render::text_width).min(right - text_l);
+        if let Some(l) = &title_layout {
+            cv.text_layout(l, text_l, 0.0, th.text);
+        }
         // Summary only in Standard/Wide tiers (upstream hides it below 210 DIP).
         let summary = Self::capsule_summary(st);
         let sx = text_l + title_w + 6.0;
@@ -1913,12 +2339,22 @@ impl Grid {
         }
         let count = crate::i18n::tr_n("capsule.count", st.items.all.len());
         match st.latest_item.and_then(|idx| st.items.all.get(idx)) {
-            Some(latest) => format!("{} · {count}", latest.display),
+            Some(latest) => format!("{} · {count}", latest.display()),
             None => count,
         }
     }
 
-    fn draw_tabs(&self, cv: &Canvas, st: &mut GridState, th: &theme::Theme, left: f32, right: f32, inner: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tabs(
+        &self,
+        cv: &Canvas,
+        st: &mut GridState,
+        th: &theme::Theme,
+        left: f32,
+        right: f32,
+        inner: f32,
+        now: f64,
+    ) {
         let r = cv.renderer();
         let Some(fmt) = r.text_format(theme::TITLE_TEXT, DWRITE_FONT_WEIGHT_NORMAL, Align::Leading, Wrap::Line, false)
         else {
@@ -1928,25 +2364,25 @@ impl Grid {
         let mut x = left - 6.0;
         let mut rects = Vec::with_capacity(st.tabs.len());
         for (i, t) in st.tabs.iter().enumerate() {
-            let Some(l) = r.layout(&t.title, &fmt, 160.0, row) else { continue };
+            let Some(l) = r.layout(&t.title, &fmt, 160.0, row - 2.0) else { continue };
             let w = render::text_width(&l).min(160.0) + 14.0;
             let tr = RectF::new(x, 7.0, (x + w).min(right), row - 9.0);
             if tr.w() < 12.0 {
                 break;
             }
             if i != st.tab {
-                cv.fill_round(tr, inner, th.hover.scale_alpha(Self::fx(st, Fx::Tab(i), motion::now_ms())));
-            }
-            let color = if i == st.tab { th.text } else { th.text_secondary };
-            cv.text(
-                &t.title,
-                RectF::new(tr.l + 7.0, 0.0, tr.r - 4.0, row - 2.0),
-                theme::TITLE_TEXT,
-                i == st.tab,
-                Align::Leading,
-                color,
-            );
-            if i == st.tab {
+                cv.fill_round(tr, inner, th.hover.scale_alpha(Self::fx(st, Fx::Tab(i), now)));
+                let _ = unsafe { l.SetMaxWidth((tr.w() - 11.0).max(1.0)) };
+                cv.text_layout(&l, tr.l + 7.0, 0.0, th.text_secondary);
+            } else {
+                cv.text(
+                    &t.title,
+                    RectF::new(tr.l + 7.0, 0.0, tr.r - 4.0, row - 2.0),
+                    theme::TITLE_TEXT,
+                    true,
+                    Align::Leading,
+                    th.text,
+                );
                 cv.fill_round(
                     RectF::new(tr.l + tr.w() / 2.0 - 8.0, row - 8.0, tr.l + tr.w() / 2.0 + 8.0, row - 5.0),
                     1.5,
@@ -1980,6 +2416,7 @@ impl Grid {
         area: RectF,
         inner: f32,
         s: f32,
+        now: f64,
     ) {
         let gl = Self::grid_layout(st, m);
         let renderer = cv.renderer();
@@ -1990,16 +2427,22 @@ impl Grid {
         let snap = |v: f32| (v * s).round() / s;
         let shadow = ap.text_shadow.then_some(th.shadow);
         let editing = st.edit.as_ref().filter(|e| !e.title).map(|e| e.index);
-        let now = motion::now_ms();
         let radius = theme::tile_radius(inner);
         let visible = gl.visible(area.h(), st.scroll);
         let retain_start = visible.start.saturating_sub(visible.len());
         let retain_end = visible.end.saturating_add(visible.len());
-        st.labels.retain(|i, _| (retain_start..retain_end).contains(i));
+        if st.labels.len() > retain_end - retain_start + 8 {
+            st.labels.retain(|i, _| (retain_start..retain_end).contains(i));
+        }
         let expanded = label_fmt
             .as_ref()
             .and_then(|_| Self::name_expansion(st, now))
             .filter(|i| visible.contains(i) && gl.tile_rect(m, *i, st.scroll).intersects(&area));
+        let full_content_paint =
+            cv.dirty.l <= area.l && cv.dirty.t <= area.t && cv.dirty.r >= area.r && cv.dirty.b >= area.b;
+        if full_content_paint {
+            st.has_pending_icons = false;
+        }
         cv.clip(area);
         let (bmp_rt, generation) = cv.bitmap_target();
         let mut icons = app().icons.borrow_mut();
@@ -2035,6 +2478,7 @@ impl Grid {
             match icons.get(key, icon_px, || shell::join(&st.dir, &item.name), bmp_rt, generation) {
                 Some(bmp) => cv.bitmap_fit(&bmp, icon_rect, if item.attrs & 0x2 != 0 { 0.55 } else { 1.0 }),
                 None => {
+                    st.has_pending_icons = true;
                     // Upstream loading placeholder: 36-unit box, 2 margin, radius 8, 1 px card stroke.
                     let k = icon_rect.w() / 36.0;
                     let pr = icon_rect.inset(2.0 * k, 2.0 * k);
@@ -2045,7 +2489,7 @@ impl Grid {
             if editing != Some(i) {
                 if let Some(fmt) = &label_fmt
                     && let std::collections::hash_map::Entry::Vacant(entry) = st.labels.entry(i)
-                    && let Some(label) = renderer.layout(&item.display, fmt, m.label_w, m.line_h * m.lines as f32)
+                    && let Some(label) = renderer.layout(item.display(), fmt, m.label_w, m.line_h * m.lines as f32)
                 {
                     entry.insert(label);
                 }
@@ -2103,7 +2547,7 @@ impl Grid {
         let Some(fmt) = fmt else { return };
         let k = Self::fx(st, Fx::Expand(i), now);
         if !st.expanded_label.as_ref().is_some_and(|l| l.index == i) {
-            let Some(layout) = cv.renderer().layout(&st.items[i].display, fmt, m.label_w, 4000.0) else { return };
+            let Some(layout) = cv.renderer().layout(st.items[i].display(), fmt, m.label_w, 4000.0) else { return };
             let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
             unsafe {
                 let _ = layout.GetMetrics(&mut metrics);
@@ -2132,24 +2576,29 @@ impl Grid {
         }
     }
 
-    fn draw_scrollbar(&self, cv: &Canvas, st: &GridState, th: &theme::Theme, m: &TileMetrics, area: RectF) {
+    fn scrollbar_thumb(st: &GridState, m: &TileMetrics, area: RectF, scroll: f32) -> Option<RectF> {
         let content_h = Self::total_height(st, m);
-        if content_h > area.h() + 0.5 {
-            let (w, _) = Self::dims(st);
-            let track = RectF::new(w - 11.5, area.t + 2.0, w - 11.5 + theme::SCROLLBAR_W, area.b - 2.0);
-            let thumb_h = (track.h() * area.h() / content_h).max(24.0).min(track.h());
-            let max = (content_h - area.h()).max(1.0);
-            let t = track.t + (track.h() - thumb_h) * (st.scroll / max).clamp(0.0, 1.0);
-            let alpha = st.bar.value(motion::now_ms());
-            if alpha <= 0.001 {
-                return;
-            }
-            cv.fill_round(
-                RectF::new(track.l, t, track.r, t + thumb_h),
-                theme::SCROLLBAR_W / 2.0,
-                th.scrollbar.scale_alpha(alpha),
-            );
+        if content_h <= area.h() + 0.5 {
+            return None;
         }
+        let (w, _) = Self::dims(st);
+        let track = RectF::new(w - 11.5, area.t + 2.0, w - 11.5 + theme::SCROLLBAR_W, area.b - 2.0);
+        let thumb_h = (track.h() * area.h() / content_h).max(24.0).min(track.h());
+        let max = (content_h - area.h()).max(1.0);
+        let t = track.t + (track.h() - thumb_h) * (scroll / max).clamp(0.0, 1.0);
+        Some(RectF::new(track.l, t, track.r, t + thumb_h))
+    }
+
+    fn draw_scrollbar(&self, cv: &Canvas, st: &GridState, th: &theme::Theme, m: &TileMetrics, area: RectF, now: f64) {
+        let Some(thumb) = Self::scrollbar_thumb(st, m, area, st.scroll) else { return };
+        if !thumb.inset(-1.0, -1.0).intersects(&cv.dirty) {
+            return;
+        }
+        let alpha = st.bar.value(now);
+        if alpha <= 0.001 {
+            return;
+        }
+        cv.fill_round(thumb, theme::SCROLLBAR_W / 2.0, th.scrollbar.scale_alpha(alpha));
     }
 
     /// Search pill replacing the title while filtering.
@@ -2189,6 +2638,7 @@ impl Grid {
         area: RectF,
         inner: f32,
         s: f32,
+        now: f64,
     ) {
         if st.hits.is_empty() {
             return;
@@ -2196,9 +2646,11 @@ impl Grid {
         let top = Self::hits_top(st, m);
         cv.clip(area);
         let header = RectF::new(area.l + 4.0, top + 4.0, area.r - 4.0, top + HITS_HEADER_H);
-        cv.line(header.l, top + 2.0, header.r, top + 2.0, th.divider, 1.0 / s);
-        let title = crate::i18n::tr_n("grid.everything", st.hits_total as usize);
-        cv.text(&title, header, 11.0, true, Align::Leading, th.text_tertiary);
+        if header.inset(-2.0, -4.0).intersects(&cv.dirty) {
+            cv.line(header.l, top + 2.0, header.r, top + 2.0, th.divider, 1.0 / s);
+            let title = crate::i18n::tr_n("grid.everything", st.hits_total as usize);
+            cv.text(&title, header, 11.0, true, Align::Leading, th.text_tertiary);
+        }
         let icon_px = (18.0 * s).round() as u32;
         let (bmp_rt, generation) = cv.bitmap_target();
         let mut icons = app().icons.borrow_mut();
@@ -2211,7 +2663,7 @@ impl Grid {
             if !matches!(st.fold, Fold::Animating { .. }) && !row.intersects(&cv.dirty) {
                 continue;
             }
-            let k = Self::fx(st, Fx::Hit(i), motion::now_ms());
+            let k = Self::fx(st, Fx::Hit(i), now);
             let fill =
                 if st.hit_sel == Some(i) { th.selected.mix(th.selected_hover, k) } else { th.hover.scale_alpha(k) };
             cv.fill_round(row, inner, fill);
@@ -2221,7 +2673,10 @@ impl Grid {
             let key = shell::items::key_for(&h.dir, &h.name, h.is_dir);
             match icons.get(key, icon_px, || h.full_path(), bmp_rt, generation) {
                 Some(b) => cv.bitmap(&b, icon_rect, 1.0),
-                None => cv.fill_round(icon_rect.inset(1.0, 1.0), 4.0, th.placeholder),
+                None => {
+                    st.has_pending_icons = true;
+                    cv.fill_round(icon_rect.inset(1.0, 1.0), 4.0, th.placeholder);
+                }
             }
             let name_r = RectF::new(row.l + 30.0, row.t, row.l + 30.0 + (row.w() - 34.0) * 0.55, row.b);
             cv.text(&h.name, name_r, 12.0, false, Align::Leading, th.text);
@@ -2600,18 +3055,48 @@ impl Grid {
                 let button = self.hit_button(dx, dy);
                 let tab = self.hit_tab(dx, dy);
                 let row = self.hit_row(dx, dy);
-                let changed = {
+                let m = self.metrics();
+                let dirty_px = {
                     let mut st = self.st.borrow_mut();
-                    let c = st.hover != tile || st.hover_button != button || st.hover_tab != tab || st.hit_hover != row;
-                    st.hover = tile;
-                    st.hover_button = button;
-                    st.hover_tab = tab;
-                    st.hit_hover = row;
-                    c
+                    let (old_tile, old_btn, old_tab, old_row) = (st.hover, st.hover_button, st.hover_tab, st.hit_hover);
+                    let changed = old_tile != tile || old_btn != button || old_tab != tab || old_row != row;
+                    if !changed {
+                        None
+                    } else {
+                        st.hover = tile;
+                        st.hover_button = button;
+                        st.hover_tab = tab;
+                        st.hit_hover = row;
+                        let now = motion::now_ms();
+                        Self::sync_fx(&mut st, now);
+                        let mut band: Option<RectF> = None;
+                        for fx in [
+                            old_tile.map(Fx::Tile),
+                            tile.map(Fx::Tile),
+                            old_btn.map(Fx::Button),
+                            button.map(Fx::Button),
+                            old_tab.map(Fx::Tab),
+                            tab.map(Fx::Tab),
+                            old_row.map(Fx::Hit),
+                            row.map(Fx::Hit),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if let Some(r) = Self::fx_rect(&st, &m, fx) {
+                                Self::union_rect(&mut band, r);
+                            }
+                        }
+                        Some(band.map(|r| Self::dip_to_px_rect(&st, r)))
+                    }
                 };
-                if changed {
+                if let Some(rect_opt) = dirty_px {
                     self.update_tooltip(tile);
-                    render::invalidate(hwnd);
+                    if let Some(r) = rect_opt {
+                        render::invalidate_area(hwnd, &r);
+                    } else {
+                        render::invalidate(hwnd);
+                    }
                 }
             }
         }
@@ -2739,6 +3224,14 @@ impl Grid {
             self.after_open(&[i], (x, y));
         } else if let Some(i) = self.hit_row(dx, dy) {
             self.open_hit(i);
+            {
+                let mut st = self.st.borrow_mut();
+                st.hit_sel = None;
+                st.hit_hover = None;
+                st.suppress_hover = Some((x, y));
+            }
+            unsafe { SetTimer(Some(self.hwnd()), TIMER_REBED, 600, None) };
+            render::invalidate(self.hwnd());
         }
     }
 
@@ -2927,24 +3420,18 @@ impl Grid {
         {
             let mut st = self.st.borrow_mut();
             let Some(item) = st.items.get(index) else { return };
-            let ext_hidden = !item.is_dir && !item.ext.is_empty() && item.display != item.name;
-            let shown = if ext_hidden { item.display.clone() } else { item.name.clone() };
+            let ext_hidden = item.has_hidden_ext();
+            let shown = if ext_hidden { item.display().to_owned() } else { item.name.clone() };
             let mut input = TextInput::new(&shown);
             // Like Explorer: select the stem, not the extension.
-            let stem_len = if !item.is_dir && !ext_hidden {
+            let stem_len = if !item.is_dir() && !ext_hidden {
                 shown.rfind('.').filter(|&d| d > 0).map(|d| shown[..d].chars().count()).unwrap_or(input.len())
             } else {
                 input.len()
             };
             input.select(0, stem_len);
-            st.edit = Some(Edit {
-                index,
-                title: false,
-                input,
-                hidden_ext: ext_hidden.then(|| item.ext.clone()).filter(|e| !e.is_empty()),
-                layout: None,
-                surrogate: None,
-            });
+            let hidden_ext = ext_hidden.then(|| item.ext_raw().to_owned()).filter(|e| !e.is_empty());
+            st.edit = Some(Edit { index, title: false, input, hidden_ext, layout: None, surrogate: None });
             st.selected.only(Some(index));
         }
         self.ensure_visible(index);
@@ -3062,17 +3549,43 @@ impl Grid {
             let Some(e) = st.edit.as_mut() else { return false };
             let t = &mut e.input;
             match vk {
-                v if v == VK_LEFT.0 => t.left(shift),
-                v if v == VK_RIGHT.0 => t.right(shift),
+                v if v == VK_LEFT.0 => {
+                    if ctrl {
+                        t.word_left(shift);
+                    } else {
+                        t.left(shift);
+                    }
+                }
+                v if v == VK_RIGHT.0 => {
+                    if ctrl {
+                        t.word_right(shift);
+                    } else {
+                        t.right(shift);
+                    }
+                }
                 v if v == VK_HOME.0 => t.move_to(0, shift),
                 v if v == VK_END.0 => t.move_to(t.len(), shift),
-                v if v == VK_BACK.0 => t.backspace(),
-                v if v == VK_DELETE.0 => t.delete(),
+                v if v == VK_BACK.0 => {
+                    if ctrl {
+                        t.backspace_word();
+                    } else {
+                        t.backspace();
+                    }
+                }
+                v if v == VK_DELETE.0 => {
+                    if ctrl {
+                        t.delete_word();
+                    } else {
+                        t.delete();
+                    }
+                }
                 v if v == VK_A.0 && ctrl => t.select_all(),
                 v if v == VK_C.0 && ctrl => crate::win::clipboard_set_text(&t.selected_text()),
                 v if v == VK_X.0 && ctrl => {
-                    crate::win::clipboard_set_text(&t.selected_text());
-                    t.backspace();
+                    if t.has_selection() {
+                        crate::win::clipboard_set_text(&t.selected_text());
+                        t.backspace();
+                    }
                 }
                 v if v == VK_V.0 && ctrl => {
                     if let Some(s) = crate::win::clipboard_text() {
@@ -3139,7 +3652,7 @@ impl Grid {
             v if v == VK_RETURN.0 && alt && !names.is_empty() => {
                 menu::invoke_verb(owner, &dir, &names, "properties");
             }
-            v if v == VK_RETURN.0 => {
+            v if v == VK_RETURN.0 && !names.is_empty() => {
                 for n in names.iter().take(16) {
                     shell::open_path(&shell::join(&dir, n), Some(&dir));
                 }
@@ -3289,20 +3802,29 @@ impl Grid {
                 }
             }
             v if v == VK_RETURN.0 && !key_down(VK_MENU) => {
-                let (hit, tile, has_hits) = {
+                let (hit, tile, has_hits, pt) = {
                     let st = self.st.borrow();
-                    (st.hit_sel, st.selected.iter().position(|s| *s), !st.hits.is_empty())
+                    (st.hit_sel, st.selected.iter().position(|s| *s), !st.hits.is_empty(), st.last_pt)
                 };
                 match (hit, tile) {
-                    (Some(i), _) => self.open_hit(i),
+                    (Some(i), _) => {
+                        self.open_hit(i);
+                        self.st.borrow_mut().hit_sel = None;
+                        unsafe { SetTimer(Some(self.hwnd()), TIMER_REBED, 600, None) };
+                        render::invalidate(self.hwnd());
+                    }
                     (None, Some(i)) => {
                         let (dir, name) = {
                             let st = self.st.borrow();
                             (st.dir.clone(), st.items[i].name.clone())
                         };
                         shell::open_path(&shell::join(&dir, &name), Some(&dir));
+                        self.after_open(&[i], pt);
                     }
-                    (None, None) if has_hits => self.open_hit(0),
+                    (None, None) if has_hits => {
+                        self.open_hit(0);
+                        unsafe { SetTimer(Some(self.hwnd()), TIMER_REBED, 600, None) };
+                    }
                     _ => {}
                 }
             }
@@ -3338,7 +3860,8 @@ impl Grid {
         self.wheel_remainder.set(0);
         let m = self.metrics();
         let hwnd = self.hwnd();
-        let close_editor = {
+        let period_ms = app().frame_period_ms();
+        let (close_editor, started_scroll) = {
             let mut st = self.st.borrow_mut();
             if !matches!(st.fold, Fold::Expanded) {
                 return;
@@ -3353,15 +3876,24 @@ impl Grid {
             }
             let step = m.cell_h() * 0.75;
             let now = motion::now_ms();
+            let from_rest = st.scroll_tw.is_none();
             // Glide toward the accumulated target; successive notches retarget smoothly.
             let mut tw = st.scroll_tw.unwrap_or(Tween::at(st.scroll));
             let target = (tw.target() - delta as f32 / WHEEL_DELTA as f32 * step).clamp(0.0, max);
+            let mut started_scroll = false;
             if (target - tw.target()).abs() > 0.001 {
-                tw.set(target, SCROLL_MS, now);
+                // Prime a fresh glide by one frame period so frame 0 produces real visual motion
+                // instead of a wasted 0-pixel raster pass.
+                let t0 = if from_rest { now - period_ms } else { now };
+                tw.set(target, SCROLL_MS, t0);
                 st.scroll_tw = Some(tw);
+                started_scroll = true;
             }
-            close_editor
+            (close_editor, started_scroll)
         };
+        if started_scroll {
+            app().request_frame();
+        }
         // The frame clock paints scroll and scrollbar changes together.
         if close_editor {
             render::invalidate(hwnd);
@@ -3537,6 +4069,9 @@ impl Grid {
 
     fn on_notify(&self, lp: LPARAM) -> Option<LRESULT> {
         use windows::Win32::UI::Controls::{NMHDR, NMTTDISPINFOW, TTN_GETDISPINFOW};
+        if lp.0 == 0 {
+            return None;
+        }
         let hdr = unsafe { &*(lp.0 as *const NMHDR) };
         if hdr.code != TTN_GETDISPINFOW {
             return None;
@@ -3591,6 +4126,7 @@ impl Grid {
         self.sync_metrics();
         self.drop_text_cache();
         self.clamp_scroll();
+        render::invalidate(self.hwnd());
         self.toast(crate::i18n::trf("toast.icon_size", &[&format!("{next:.0}")]));
     }
 
@@ -3654,11 +4190,23 @@ impl Grid {
                 Some(LRESULT(0))
             }
             WM_ERASEBKGND => Some(LRESULT(1)),
-            WM_SIZE => {
-                if let Ok(mut st) = self.st.try_borrow_mut() {
-                    st.size = ((lp.0 & 0xFFFF) as i32, ((lp.0 >> 16) & 0xFFFF) as i32);
+            WM_CLOSE => {
+                // Alt+F4 must not destroy a desktop widget or permanently orphan the drawer HWND.
+                if self.kind == Kind::Drawer {
+                    app().hide_drawer();
                 }
-                self.clamp_scroll();
+                Some(LRESULT(0))
+            }
+            WM_SIZE => {
+                let expanded = if let Ok(mut st) = self.st.try_borrow_mut() {
+                    st.size = ((lp.0 & 0xFFFF) as i32, ((lp.0 >> 16) & 0xFFFF) as i32);
+                    matches!(st.fold, Fold::Expanded)
+                } else {
+                    false
+                };
+                if expanded {
+                    self.clamp_scroll();
+                }
                 render::invalidate(hwnd);
                 Some(LRESULT(0))
             }
@@ -3677,7 +4225,9 @@ impl Grid {
                         } else {
                             let mut st = self.st.borrow_mut();
                             st.bar.set(0.0, 300.0, motion::now_ms());
-                            st.wants_frame = true;
+                            st.bar_active = true;
+                            drop(st);
+                            app().request_frame();
                         }
                     }
                     TIMER_AUTOSCROLL => self.autoscroll_tick(),
@@ -3690,6 +4240,8 @@ impl Grid {
                             let remaining = start + TOAST_MS - TOAST_FADE_OUT_MS - motion::now_ms();
                             if remaining > 0.0 {
                                 unsafe { SetTimer(Some(hwnd), TIMER_TOAST_FADE, remaining.ceil() as u32, None) };
+                            } else {
+                                app().request_frame();
                             }
                         }
                     }
@@ -3703,6 +4255,9 @@ impl Grid {
                         unsafe {
                             let _ = KillTimer(Some(hwnd), TIMER_EXPAND);
                         }
+                        let mut st = self.st.borrow_mut();
+                        Self::sync_fx(&mut st, motion::now_ms());
+                        drop(st);
                         render::invalidate(hwnd);
                     }
                     TIMER_SLOW_RENAME => {
@@ -3851,15 +4406,31 @@ impl Grid {
             }
             WM_MOUSELEAVE => {
                 self.hide_tooltip();
-                if let Ok(mut st) = self.st.try_borrow_mut() {
+                let had_hover = if let Ok(mut st) = self.st.try_borrow_mut() {
+                    let any = st.hover.is_some()
+                        || st.hover_button.is_some()
+                        || st.hover_tab.is_some()
+                        || st.hit_hover.is_some()
+                        || Self::capsule_look(&st);
                     st.tip_for = None;
                     st.inside = false;
                     st.hover = None;
                     st.hover_button = None;
+                    st.hover_tab = None;
+                    st.hit_hover = None;
                     st.last_pt = (-1000, -1000);
-                }
+                    if any {
+                        Self::sync_fx(&mut st, motion::now_ms());
+                    }
+                    any
+                } else {
+                    false
+                };
                 self.arm_collapse_timer();
-                render::invalidate(hwnd);
+                if had_hover {
+                    app().request_frame();
+                }
+                app().schedule_idle_trim();
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
@@ -3995,7 +4566,7 @@ impl DropHost for Grid {
         {
             let st = self.st.borrow();
             let item = &st.items[i];
-            if item.is_dir {
+            if item.is_dir() {
                 return Some((shell::join(&st.dir, &item.name), Some(i)));
             }
         }

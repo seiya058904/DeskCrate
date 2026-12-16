@@ -387,9 +387,9 @@ pub fn expand_path(raw: &str) -> String {
             return format!("{}{}", base, &s[token.len()..]).replace('/', "\\");
         }
     }
-    let s = if let Some(rest) = s.strip_prefix('~') {
+    let s = if s == "~" || s.starts_with("~\\") || s.starts_with("~/") {
         let home = std::env::var("USERPROFILE").unwrap_or_default();
-        format!("{home}{rest}")
+        format!("{home}{}", &s[1..])
     } else {
         s.to_owned()
     };
@@ -450,7 +450,7 @@ impl ConfigStore {
 
     /// Re-reads the file. Returns `Ok(true)` when the content changed and parsed.
     pub fn reload_if_changed(&mut self) -> Result<bool, String> {
-        let text = std::fs::read_to_string(&self.path).map_err(|e| {
+        let text = read_with_retry(&self.path).map_err(|e| {
             self.writable = false;
             self.last_hash = None;
             e.to_string()
@@ -512,7 +512,7 @@ impl ConfigStore {
     }
 
     pub fn set_grid_rect(&mut self, id: &str, monitor: &str, r: [f32; 4]) {
-        let round = |v: f32| ((v * 10.0).round() / 10.0) as f64;
+        let round = |v: f32| (f64::from(v) * 10.0).round() / 10.0;
         if let Some(t) = self.grid_table_mut(id) {
             set_field(t, "monitor", value(monitor));
             for (field, v) in ["x", "y", "w", "h"].into_iter().zip(r) {
@@ -561,7 +561,8 @@ impl ConfigStore {
     }
 
     pub fn add_grid(&mut self, title: &str, path: &str) -> String {
-        let id = format!("g{:x}", crate::util::tick_ms());
+        let base = format!("g{:x}", crate::util::tick_ms());
+        let id = self.unique_grid_id(&base);
         let mut t = Table::new();
         t.insert("id", value(id.clone()));
         t.insert("title", value(title));
@@ -575,6 +576,21 @@ impl ConfigStore {
         }
         self.save();
         id
+    }
+
+    fn unique_grid_id(&self, base: &str) -> String {
+        let exists = |cand: &str| {
+            self.cfg.grids.iter().any(|g| g.id == cand)
+                || self
+                    .doc
+                    .get("grid")
+                    .and_then(Item::as_array_of_tables)
+                    .is_some_and(|aot| aot.iter().any(|t| t.get("id").and_then(Item::as_str) == Some(cand)))
+        };
+        if !exists(base) {
+            return base.to_owned();
+        }
+        (2..).map(|n| format!("{base}-{n}")).find(|cand| !exists(cand)).unwrap()
     }
 
     pub fn remove_grid(&mut self, id: &str) {
@@ -604,13 +620,41 @@ fn create_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
     }
 }
 
+fn is_sharing_violation(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32 | 33)) || err.kind() == io::ErrorKind::PermissionDenied
+}
+
+fn read_with_retry(path: &Path) -> io::Result<String> {
+    for attempt in 0..3 {
+        match std::fs::read_to_string(path) {
+            Ok(text) => return Ok(text),
+            Err(e) if attempt < 2 && is_sharing_violation(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
 /// Replaces the configuration only after its complete contents are written.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let (tmp, mut file) = create_temp(dir)?;
     let written = file.write_all(bytes);
     drop(file);
-    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    let result = written.and_then(|()| {
+        for attempt in 0..3 {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < 2 && is_sharing_violation(&e) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(tmp);
     }
@@ -765,6 +809,24 @@ path = ""
         assert_eq!(store.reload_if_changed(), Ok(true));
         store.set_value("general", "autostart", true.into());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[general]\nautostart = true # keep\n");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn clean_rect_rounding_unique_add_and_tilde_expansion() {
+        let (path, mut file) = create_temp(&std::env::temp_dir()).unwrap();
+        file.write_all(b"").unwrap();
+        drop(file);
+        let mut store = ConfigStore::load_or_create(path.clone());
+        let a = store.add_grid("A", r"C:\A");
+        let b = store.add_grid("B", r"C:\B");
+        assert_ne!(a, b);
+        store.set_grid_rect(&a, "mon1", [12.34, 45.67, 280.0, 400.0]);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("x = 12.3\n") || saved.contains("x = 12.3\r\n"), "{saved}");
+        assert!(saved.contains("y = 45.7\n") || saved.contains("y = 45.7\r\n"), "{saved}");
+        assert!(!saved.contains("30000"), "unexpected f32 noise in {saved}");
+        assert_eq!(expand_path("~foo\\bar"), "~foo\\bar");
         std::fs::remove_file(path).unwrap();
     }
 }
