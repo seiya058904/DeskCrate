@@ -1,3 +1,9 @@
+<p align="center">
+  <a href="https://github.com/seiya058904/DeskCrate/releases/latest">
+    <img src="docs/readme-cover.svg" width="100%" alt="DeskCrate — Two real folders fold into an open blue desktop crate." />
+  </a>
+</p>
+
 <!-- project:start -->
 # DeskCrate
 
@@ -5,12 +11,6 @@ A lean, native Windows desktop organizer written in pure Rust. Grids on your des
 
 **[Download v0.2.0](https://github.com/seiya058904/DeskCrate/releases/latest)** · [Source](https://github.com/seiya058904/DeskCrate)
 <!-- project:end -->
-
-<p align="center">
-  <a href="https://github.com/seiya058904/DeskCrate/releases/latest">
-    <img src="docs/readme-cover.svg" width="100%" alt="DeskCrate — illustrated cover showing a translucent Mica desktop folder grid, a folded smart capsule pill, quick filter, and an edge drawer tab" />
-  </a>
-</p>
 
 <div align="center">
 
