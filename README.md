@@ -9,14 +9,14 @@
 
 A lean, native Windows desktop organizer written in pure Rust. Grids on your desktop are live views of real folders. They can fold into smart capsules, or move into a drawer so the desktop stays empty.
 
-**[Download v0.2.0](https://github.com/seiya058904/DeskCrate/releases/latest)** · [Source](https://github.com/seiya058904/DeskCrate)
+**[Download v0.2.1](https://github.com/seiya058904/DeskCrate/releases/latest)** · [Source](https://github.com/seiya058904/DeskCrate)
 <!-- project:end -->
 
 <div align="center">
 
 <h2>🗂️ A Tidy Desktop That Costs Almost Nothing</h2>
 
-<p><strong>One 0.95 MB exe. About 6 MB of memory. 0 ms of CPU while idle.</strong></p>
+<p><strong>One 1.03 MiB exe. About 5–7 MiB of memory. 0 ms of CPU while idle.</strong></p>
 
 <p>Grids that show real folders and fold into capsules on hover,<br>
 with spring-driven motion you can interrupt at any point, the real Explorer menus, and drag and drop.</p>
@@ -25,7 +25,7 @@ with spring-driven motion you can interrupt at any point, the real Explorer menu
   <a href="https://github.com/seiya058904/DeskCrate/releases/latest"><img src="https://img.shields.io/github/v/release/seiya058904/DeskCrate?style=flat-square&amp;label=release&amp;color=3B82F6&amp;labelColor=131E33" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-2563EB?style=flat-square&amp;labelColor=131E33" alt="Windows 10 and 11" />
   <img src="https://img.shields.io/badge/Rust-Win32%20%2B%20Direct2D-0EA5E9?style=flat-square&amp;labelColor=131E33" alt="Pure Rust Win32 and Direct2D" />
-  <img src="https://img.shields.io/badge/exe-0.95%20MB%20portable-10B981?style=flat-square&amp;labelColor=131E33" alt="0.95 MB portable executable" />
+  <img src="https://img.shields.io/badge/exe-1.03%20MiB%20portable-10B981?style=flat-square&amp;labelColor=131E33" alt="1.03 MiB portable executable" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-64748B?style=flat-square&amp;labelColor=131E33" alt="GPL-3.0-only license" /></a>
 </p>
 
@@ -138,12 +138,12 @@ Keep your active folders pinned right on the wallpaper, fold them into sleek cap
 <a id="footprint"></a>
 ## 📏 Footprint
 
-<sub>v0.2.0 Release on Windows 11, median of three runs with one grid of 100 items.</sub>
+<sub>v0.2.1 Release on Windows 11, median of three runs with one grid of 100 items.</sub>
 
 | Budget | Target | Measured |
 | :--- | :--- | :--- |
-| **Executable** (static CRT, icon included) | `< 5 MiB` | **1,030,144 bytes** |
-| **Idle private memory** | `< 20 MiB` | **7.46 MiB** |
+| **Executable** (static CRT, icon included) | `< 5 MiB` | **1,081,856 bytes** |
+| **Idle private memory** | `< 20 MiB` | **7.33 MiB** |
 | **Idle CPU** | `~0` | **0.0 ms over 3 s** |
 | **Processes left after exit** | none | **single process, exits cleanly** |
 
@@ -158,10 +158,10 @@ pwsh scripts/check-budget.ps1 -Build -Launch
 
 **[Get the latest release →](https://github.com/seiya058904/DeskCrate/releases/latest)**
 
-| Current release · v0.2.0 | Download |
+| Current release · v0.2.1 | Download |
 | :--- | :--- |
-| **Windows x64 portable executable** | [deskcrate.exe](https://github.com/seiya058904/DeskCrate/releases/download/v0.2.0/deskcrate.exe) |
-| **File integrity** | [SHA256SUMS.txt](https://github.com/seiya058904/DeskCrate/releases/download/v0.2.0/SHA256SUMS.txt) |
+| **Windows x64 portable executable** | [deskcrate.exe](https://github.com/seiya058904/DeskCrate/releases/download/v0.2.1/deskcrate.exe) |
+| **File integrity** | [SHA256SUMS.txt](https://github.com/seiya058904/DeskCrate/releases/download/v0.2.1/SHA256SUMS.txt) |
 
 1. Download `deskcrate.exe` into any folder and launch it.
 2. On first run, DeskCrate writes a commented `config.toml` next to the executable (or in `%LOCALAPPDATA%\DeskCrate` if the folder is not writable) with default *Desktop* and *Downloads* grids.
